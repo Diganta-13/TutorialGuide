@@ -166,7 +166,7 @@ def list_sessions(limit: int = 20, offset: int = 0) -> SessionListResponse:
             for row in rows
         ]
         return SessionListResponse(
-            sessions=items,
+            items=items,
             total=total,
             limit=clamped_limit,
             offset=clamped_offset,

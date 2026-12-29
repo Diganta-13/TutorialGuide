@@ -58,7 +58,7 @@ class SessionSummary(BaseModel):
 
 
 class SessionListResponse(BaseModel):
-    sessions: list[SessionSummary]
+    items: list[SessionSummary]
     total: int
     limit: int
     offset: int

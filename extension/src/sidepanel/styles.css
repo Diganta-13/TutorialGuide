@@ -296,6 +296,11 @@ input:focus-visible {
   min-width: 0;
 }
 
+.session-top .badge {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .session-title {
   margin: 0;
   font-size: 13px;

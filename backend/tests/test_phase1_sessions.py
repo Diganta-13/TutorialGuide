@@ -170,8 +170,8 @@ def test_list_detail_and_job_endpoints(isolated_client):
     assert list_data["total"] == 1
     assert list_data["limit"] == 10
     assert list_data["offset"] == 0
-    assert list_data["sessions"][0]["session_id"] == session_id
-    assert list_data["sessions"][0]["chat_ready"] is False
+    assert list_data["items"][0]["session_id"] == session_id
+    assert list_data["items"][0]["chat_ready"] is False
 
     detail = client.get(f"/api/v1/sessions/{session_id}", headers=_auth_headers())
     assert detail.status_code == 200
