@@ -1,0 +1,14 @@
+fastapi
+uvicorn[standard]
+pydantic
+pydantic-settings
+httpx
+youtube-transcript-api
+yt-dlp
+opencv-python-headless
+chromadb
+rank-bm25
+sympy
+playwright
+python-multipart
+pytest
