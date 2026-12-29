@@ -10,14 +10,157 @@
     <main class="container">
       <header class="header">
         <h1>Tutorial Guide</h1>
-        <span id="status-badge" class="badge badge-idle">Unchecked</span>
+        <div class="header-actions">
+          <span id="status-badge" class="badge badge-idle">Unchecked</span>
+          <button
+            id="settings-toggle-btn"
+            class="btn-secondary btn-compact"
+            type="button"
+            aria-expanded="false"
+            aria-controls="settings-panel"
+          >
+            Settings
+          </button>
+        </div>
       </header>
 
-      <section class="card">
-        <p class="subtitle">Local Backend Status</p>
-        <button id="check-btn" type="button">Check Backend</button>
+      <section id="settings-panel" class="card hidden" aria-label="Extension settings">
+        <div class="card-header">
+          <p class="subtitle">Backend Settings</p>
+        </div>
 
-        <dl class="details">
+        <div class="field">
+          <label for="backend-url-input">Backend Base URL</label>
+          <input
+            id="backend-url-input"
+            type="url"
+            placeholder="http://127.0.0.1:8000"
+            autocomplete="off"
+            spellcheck="false"
+          />
+        </div>
+
+        <div class="field">
+          <label for="client-token-input">X-TG-Client-Token</label>
+          <div class="input-row">
+            <input
+              id="client-token-input"
+              type="password"
+              placeholder="Paste shared client token"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button
+              id="token-visibility-btn"
+              class="btn-secondary btn-compact"
+              type="button"
+              aria-label="Show token"
+              aria-pressed="false"
+            >
+              Show
+            </button>
+          </div>
+        </div>
+
+        <div class="settings-footer">
+          <button id="save-settings-btn" type="button" class="btn-compact">
+            Save Settings
+          </button>
+          <span id="settings-feedback" class="feedback hidden" role="status"></span>
+        </div>
+      </section>
+
+      <section id="consent-banner" class="banner banner-amber hidden" role="region" aria-label="Privacy consent notice">
+        <p class="banner-text">
+          Privacy consent is required before analyzing videos.
+        </p>
+        <button id="review-consent-btn" class="btn-secondary btn-compact" type="button">
+          Review Privacy Consent
+        </button>
+      </section>
+
+      <section class="card" aria-label="Current video">
+        <div class="card-header">
+          <p class="subtitle">Current Video</p>
+          <button id="refresh-video-btn" class="btn-secondary btn-compact" type="button">
+            Refresh
+          </button>
+        </div>
+
+        <div id="video-detected-view" class="video-state hidden">
+          <p id="video-title" class="video-title"></p>
+          <div class="badge-row">
+            <span id="video-key-badge" class="badge badge-info"></span>
+            <span id="video-iframe-badge" class="badge badge-subtle hidden">iframe</span>
+          </div>
+          <dl class="details compact-details">
+            <div>
+              <dt>Duration</dt>
+              <dd id="video-duration">--:--</dd>
+            </div>
+            <div>
+              <dt>Playback</dt>
+              <dd id="video-playback">Paused · --:--</dd>
+            </div>
+          </dl>
+        </div>
+
+        <div id="video-ad-view" class="notice notice-amber hidden" role="status">
+          YouTube ad playing — waiting for the tutorial video...
+        </div>
+
+        <div id="video-empty-view" class="empty-state">
+          No tutorial video detected on this tab. Open a YouTube or course video page.
+        </div>
+
+        <button id="analyze-btn" type="button" disabled>
+          Analyze Full Video
+        </button>
+        <div id="analyze-banner" class="notice notice-info hidden" role="status"></div>
+      </section>
+
+      <section class="card" aria-label="Saved sessions">
+        <div class="card-header">
+          <div class="title-with-badge">
+            <p class="subtitle">Saved Sessions</p>
+            <span id="sessions-count-badge" class="badge badge-subtle">0</span>
+          </div>
+          <button id="refresh-sessions-btn" class="btn-secondary btn-compact" type="button">
+            Refresh
+          </button>
+        </div>
+
+        <div id="sessions-token-notice" class="banner banner-amber hidden" role="region" aria-label="Token required">
+          <p class="banner-text">
+            Set X-TG-Client-Token in Settings to load sessions.
+          </p>
+          <button id="open-settings-for-token-btn" class="btn-secondary btn-compact" type="button">
+            Open Settings
+          </button>
+        </div>
+
+        <p id="sessions-loading" class="muted-msg hidden" role="status">
+          Loading sessions...
+        </p>
+
+        <p id="sessions-error" class="error hidden" role="alert"></p>
+
+        <div id="sessions-empty" class="empty-state hidden">
+          No analyzed sessions yet.
+        </div>
+
+        <ul id="sessions-list" class="sessions-list hidden" aria-label="Saved session items"></ul>
+      </section>
+
+      <section class="card card-compact" aria-label="Local backend status">
+        <div class="card-header">
+          <p class="subtitle">Local Backend Status</p>
+          <button id="check-btn" class="btn-secondary btn-compact" type="button">
+            Check Backend
+          </button>
+        </div>
+
+        <dl class="details compact-details">
           <div>
             <dt>Connection</dt>
             <dd id="conn-value">—</dd>
@@ -32,10 +175,39 @@
           </div>
         </dl>
 
-        <p id="error-msg" class="error hidden"></p>
+        <p id="error-msg" class="error hidden" role="alert"></p>
       </section>
     </main>
 
+    <div
+      id="consent-modal"
+      class="modal-overlay hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="consent-modal-title"
+      aria-describedby="consent-modal-desc"
+    >
+      <div class="modal-card">
+        <h2 id="consent-modal-title">Privacy &amp; Data Processing</h2>
+        <p id="consent-modal-desc" class="modal-text">
+          Tutorial Guide stays local to your tab until you choose to analyze a video.
+          When you click <strong>Analyze Full Video</strong>, the video URL,
+          audio/transcript, and sampled frames are sent to your configured local
+          backend (<span id="consent-backend-url" class="mono">http://127.0.0.1:8000</span>)
+          for processing.
+        </p>
+        <div class="modal-actions">
+          <button id="consent-accept-btn" type="button">
+            I Understand &amp; Accept
+          </button>
+          <button id="consent-decline-btn" class="btn-secondary" type="button">
+            Not Now
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <script src="api.js"></script>
     <script src="app.js"></script>
   </body>
 </html>
