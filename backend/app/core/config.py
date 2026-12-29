@@ -30,6 +30,10 @@ class Settings(BaseSettings):
         path = Path(self.db_path)
         return path if path.is_absolute() else (BACKEND_DIR / path).resolve()
 
+    def resolved_temp_media_dir(self) -> Path:
+        path = Path(self.temp_media_dir)
+        return path if path.is_absolute() else (BACKEND_DIR / path).resolve()
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:

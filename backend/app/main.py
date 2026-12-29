@@ -6,6 +6,8 @@ from fastapi.exceptions import HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from app.api import jobs, sessions
+from app.core.cleanup import cleanup_expired_temp_media
 from app.core.config import get_settings
 from app.core.db import get_connection, init_db
 from app.core.security import verify_client_token
@@ -16,6 +18,10 @@ settings = get_settings()
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
+    cleanup_expired_temp_media(
+        temp_dir=settings.resolved_temp_media_dir(),
+        ttl_minutes=settings.temp_ttl_minutes,
+    )
     yield
 
 
@@ -68,6 +74,10 @@ def health() -> dict[str, str | bool]:
         "db": db_status,
         "ffmpeg": shutil.which("ffmpeg") is not None,
     }
+
+
+app.include_router(sessions.router, prefix="/api/v1")
+app.include_router(jobs.router, prefix="/api/v1")
 
 
 @app.get("/api/v1/auth-check", dependencies=[Depends(verify_client_token)])

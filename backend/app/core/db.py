@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
-    job_type TEXT NOT NULL CHECK (job_type IN ('ingest', 'visual', 'pdf')),
+    job_type TEXT NOT NULL CHECK (job_type IN ('ingest', 'visual', 'pdf', 'analyze')),
     status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'ingesting', 'analyzing', 'indexed', 'partial', 'failed')),
     progress_pct INTEGER NOT NULL DEFAULT 0,
     stage TEXT,
