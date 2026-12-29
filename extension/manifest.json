@@ -23,5 +23,13 @@
   },
   "side_panel": {
     "default_path": "src/sidepanel/index.html"
-  }
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["src/content/video_detector.js"],
+      "all_frames": true,
+      "run_at": "document_idle"
+    }
+  ]
 }
