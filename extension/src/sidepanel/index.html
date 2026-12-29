@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Tutorial Guide</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <main class="container">
+      <header class="header">
+        <h1>Tutorial Guide</h1>
+        <span id="status-badge" class="badge badge-idle">Unchecked</span>
+      </header>
+
+      <section class="card">
+        <p class="subtitle">Local Backend Status</p>
+        <button id="check-btn" type="button">Check Backend</button>
+
+        <dl class="details">
+          <div>
+            <dt>Connection</dt>
+            <dd id="conn-value">—</dd>
+          </div>
+          <div>
+            <dt>Database</dt>
+            <dd id="db-value">—</dd>
+          </div>
+          <div>
+            <dt>FFmpeg</dt>
+            <dd id="ffmpeg-value">—</dd>
+          </div>
+        </dl>
+
+        <p id="error-msg" class="error hidden"></p>
+      </section>
+    </main>
+
+    <script src="app.js"></script>
+  </body>
+</html>
