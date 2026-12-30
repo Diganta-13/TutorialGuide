@@ -117,6 +117,87 @@
           Analyze Full Video
         </button>
         <div id="analyze-banner" class="notice notice-info hidden" role="status"></div>
+
+        <div
+          id="login-required-card"
+          class="callout callout-amber hidden"
+          role="region"
+          aria-label="Private or login-protected video"
+        >
+          <p class="callout-title">Private / Login-Protected Video</p>
+          <p id="login-required-desc" class="callout-text">
+            Offline Mode A analysis could not access this login-protected player.
+            Mode B Live Capture will be needed to capture audio and frames directly from the tab.
+          </p>
+          <p id="login-required-note" class="callout-note hidden" role="status"></p>
+          <div class="callout-actions">
+            <button id="mode-b-btn" class="btn-secondary btn-compact" type="button">
+              Use Mode B Live Capture (Phase 6)
+            </button>
+            <button id="login-required-dismiss-btn" class="btn-secondary btn-compact" type="button">
+              Dismiss
+            </button>
+          </div>
+        </div>
+
+        <div id="job-progress-panel" class="job-panel hidden" aria-label="Analysis job progress">
+          <div class="job-header">
+            <div class="job-badges">
+              <span id="job-status-pill" class="badge badge-idle">queued</span>
+              <span id="job-mode-badge" class="badge badge-subtle hidden">offline</span>
+              <span id="job-cached-badge" class="badge badge-info hidden">Loaded from cache</span>
+            </div>
+            <span id="job-percent" class="job-percent">0%</span>
+          </div>
+
+          <p id="job-inspected-title" class="job-inspected-title hidden"></p>
+
+          <div class="job-stage-row">
+            <span id="job-stage-label" class="job-stage-label">Queued</span>
+            <span id="job-updated-at" class="job-updated-at"></span>
+          </div>
+
+          <div
+            id="job-progress-track"
+            class="progress-track"
+            role="progressbar"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuenow="0"
+          >
+            <div id="job-progress-fill" class="progress-fill is-active"></div>
+          </div>
+
+          <div id="job-chat-ready-row" class="job-readiness-row">
+            <span id="job-chat-ready-badge" class="badge badge-ok hidden">
+              Chat Ready · Transcript Indexed
+            </span>
+            <span id="job-preparing-label" class="muted-msg hidden">
+              Preparing transcript...
+            </span>
+          </div>
+
+          <p id="job-error-msg" class="error hidden" role="alert"></p>
+
+          <div class="job-poll-error hidden" id="job-poll-error-box" role="alert">
+            <p id="job-poll-error-text" class="error"></p>
+            <button id="job-retry-poll-btn" class="btn-secondary btn-compact" type="button">
+              Retry Poll
+            </button>
+          </div>
+
+          <div class="job-actions">
+            <button id="job-reanalyze-btn" class="btn-secondary btn-compact hidden" type="button">
+              Re-analyze
+            </button>
+            <button id="job-stop-poll-btn" class="btn-secondary btn-compact hidden" type="button">
+              Stop Polling
+            </button>
+            <button id="job-dismiss-btn" class="btn-secondary btn-compact hidden" type="button">
+              Dismiss
+            </button>
+          </div>
+        </div>
       </section>
 
       <section class="card" aria-label="Saved sessions">

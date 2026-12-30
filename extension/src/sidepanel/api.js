@@ -143,6 +143,14 @@
     });
   }
 
+  function getSessionDetail(baseUrl, token, sessionId) {
+    const root = normalizeBaseUrl(baseUrl);
+    return requestJson(`${root}/api/v1/sessions/${encodeURIComponent(sessionId)}`, {
+      method: "GET",
+      headers: buildAuthHeaders(token, false),
+    });
+  }
+
   function getJobStatus(baseUrl, token, jobId) {
     const root = normalizeBaseUrl(baseUrl);
     return requestJson(`${root}/api/v1/jobs/${encodeURIComponent(jobId)}`, {
@@ -156,6 +164,7 @@
     normalizeBaseUrl,
     checkHealth,
     listSessions,
+    getSessionDetail,
     analyzeSession,
     deleteSession,
     getJobStatus,
