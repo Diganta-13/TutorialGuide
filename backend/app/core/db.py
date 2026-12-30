@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS transcript_segments (
     start_sec REAL NOT NULL,
     end_sec REAL NOT NULL,
     text TEXT NOT NULL,
-    source TEXT NOT NULL CHECK (source IN ('captions', 'groq_whisper', 'faster_whisper')),
+    source TEXT NOT NULL CHECK (source IN ('captions', 'caption_manual', 'caption_auto', 'groq_whisper', 'faster_whisper')),
     confidence REAL,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
