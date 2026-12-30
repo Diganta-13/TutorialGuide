@@ -12,6 +12,8 @@ from app.models.schemas import (
     SessionDetail,
     SessionListResponse,
     SessionSummary,
+    SessionTranscriptResponse,
+    TranscriptSegmentResponse,
 )
 from app.services.canonical import canonicalize_url
 
@@ -298,5 +300,45 @@ def get_job_status(job_id: str) -> JobStatusResponse | None:
 
         chat_ready = _compute_chat_ready(conn, row["session_id"], row["status"])
         return _row_to_job(row, chat_ready)
+    finally:
+        conn.close()
+
+
+def get_session_transcript(session_id: str) -> SessionTranscriptResponse | None:
+    conn = get_connection()
+    try:
+        exists = conn.execute(
+            "SELECT 1 FROM sessions WHERE id = ?;",
+            (session_id,),
+        ).fetchone()
+        if exists is None:
+            return None
+
+        rows = conn.execute(
+            """
+            SELECT id, start_sec, end_sec, text, source, confidence
+            FROM transcript_segments
+            WHERE session_id = ?
+            ORDER BY start_sec ASC, end_sec ASC;
+            """,
+            (session_id,),
+        ).fetchall()
+
+        segments = [
+            TranscriptSegmentResponse(
+                segment_id=r["id"],
+                start_sec=r["start_sec"],
+                end_sec=r["end_sec"],
+                text=r["text"],
+                source=r["source"],
+                confidence=r["confidence"],
+            )
+            for r in rows
+        ]
+        return SessionTranscriptResponse(
+            session_id=session_id,
+            count=len(segments),
+            segments=segments,
+        )
     finally:
         conn.close()

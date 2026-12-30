@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response, status
 
 from app.core.security import verify_client_token
 from app.models.schemas import (
@@ -6,8 +6,10 @@ from app.models.schemas import (
     AnalyzeSessionResponse,
     SessionDetail,
     SessionListResponse,
+    SessionTranscriptResponse,
 )
 from app.services import session_service
+from app.services.ingestion_worker import run_ingestion_job
 
 router = APIRouter(
     prefix="/sessions",
@@ -17,7 +19,11 @@ router = APIRouter(
 
 
 @router.post("/analyze", response_model=AnalyzeSessionResponse)
-def analyze_session(payload: AnalyzeSessionRequest, response: Response) -> AnalyzeSessionResponse:
+def analyze_session(
+    payload: AnalyzeSessionRequest,
+    response: Response,
+    background_tasks: BackgroundTasks,
+) -> AnalyzeSessionResponse:
     try:
         session, job, cached = session_service.create_or_get_session(payload)
     except ValueError as exc:
@@ -31,6 +37,15 @@ def analyze_session(payload: AnalyzeSessionRequest, response: Response) -> Analy
                 }
             },
         ) from exc
+
+    if not cached and job is not None and payload.mode in ("auto", "offline"):
+        background_tasks.add_task(
+            run_ingestion_job,
+            session["id"],
+            job.job_id,
+            session["url"],
+            session["platform"] or "generic",
+        )
 
     response.status_code = status.HTTP_200_OK if cached else status.HTTP_202_ACCEPTED
     return AnalyzeSessionResponse(
@@ -66,6 +81,23 @@ def get_session(session_id: str) -> SessionDetail:
             },
         )
     return detail
+
+
+@router.get("/{session_id}/transcript", response_model=SessionTranscriptResponse)
+def get_session_transcript(session_id: str) -> SessionTranscriptResponse:
+    transcript = session_service.get_session_transcript(session_id)
+    if transcript is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "error": {
+                    "code": "SESSION_NOT_FOUND",
+                    "message": f"Session '{session_id}' not found.",
+                    "details": None,
+                }
+            },
+        )
+    return transcript
 
 
 @router.delete("/{session_id}")

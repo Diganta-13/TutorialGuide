@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     version: str = "0.1.0"
 
     groq_api_key: str = ""
+    groq_stt_model: str = "whisper-large-v3-turbo"
     gemini_api_key: str = ""
     openrouter_api_key: str = ""
     tg_client_token: str = "dev-local-token-change-me"

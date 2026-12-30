@@ -10,6 +10,7 @@ BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
+from app.api import sessions as sessions_api_mod
 from app.core import config as config_mod
 from app.core import db as db_mod
 from app.core.cleanup import cleanup_expired_temp_media
@@ -37,6 +38,7 @@ def isolated_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(config_mod, "get_settings", lambda: test_settings)
     monkeypatch.setattr(db_mod, "get_settings", lambda: test_settings)
     monkeypatch.setattr(svc_mod, "get_settings", lambda: test_settings)
+    monkeypatch.setattr(sessions_api_mod, "run_ingestion_job", lambda *args, **kwargs: None)
     app.dependency_overrides[get_settings] = lambda: test_settings
 
     db_mod.init_db(db_file)
