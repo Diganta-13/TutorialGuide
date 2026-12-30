@@ -5,6 +5,56 @@ const STORAGE_KEYS = {
   CLIENT_TOKEN: "tg_client_token",
 };
 const SESSIONS_PAGE_LIMIT = 20;
+const POLL_INTERVAL_MS = 2000;
+const MAX_CONSECUTIVE_POLL_FAILURES = 3;
+const TERMINAL_STATUSES = new Set(["indexed", "partial", "failed"]);
+const NON_TERMINAL_STATUSES = new Set(["queued", "ingesting", "analyzing"]);
+const STAGE_LABELS = {
+  queued: "Queued",
+  init: "Initializing",
+  starting: "Starting",
+  captions: "Fetching Captions",
+  fetching_captions: "Fetching Captions",
+  transcript: "Extracting Transcript",
+  audio_download: "Downloading Audio",
+  audio_extract: "Extracting Audio",
+  audio_chunking: "Chunking Audio",
+  audio_stt: "Audio Transcription",
+  asr: "Audio Transcription",
+  whisper: "Audio Transcription",
+  transcript_index: "Indexing Transcript",
+  indexing_transcript: "Indexing Transcript",
+  video_download: "Downloading Video",
+  keyframes: "Extracting Keyframes",
+  storyboard: "Processing Storyboards",
+  dedup: "Filtering Frames",
+  visual_filter: "Filtering Frames",
+  frame_router: "Routing Frames",
+  ocr: "Slide OCR",
+  visual_ocr: "Slide OCR",
+  visual_vlm: "Visual VLM",
+  vlm: "Visual VLM",
+  indexing: "Indexing Content",
+  vector_index: "Indexing Vectors",
+  finalizing: "Finalizing",
+  indexed: "Completed",
+  complete: "Completed",
+  completed: "Completed",
+  partial: "Completed (Partial)",
+  failed: "Failed",
+};
+const UPPERCASE_STAGE_ACRONYMS = new Set([
+  "vlm",
+  "ocr",
+  "asr",
+  "stt",
+  "pdf",
+  "api",
+  "url",
+  "id",
+  "llm",
+  "rag",
+]);
 
 const api = globalThis.TGApi;
 
@@ -39,6 +89,34 @@ const videoPlayback = document.getElementById("video-playback");
 const analyzeBtn = document.getElementById("analyze-btn");
 const analyzeBanner = document.getElementById("analyze-banner");
 
+// 403 LOGIN_REQUIRED (Mode B) callout elements
+const loginRequiredCard = document.getElementById("login-required-card");
+const loginRequiredDesc = document.getElementById("login-required-desc");
+const loginRequiredNote = document.getElementById("login-required-note");
+const modeBBtn = document.getElementById("mode-b-btn");
+const loginRequiredDismissBtn = document.getElementById("login-required-dismiss-btn");
+
+// Job progress panel elements
+const jobProgressPanel = document.getElementById("job-progress-panel");
+const jobStatusPill = document.getElementById("job-status-pill");
+const jobModeBadge = document.getElementById("job-mode-badge");
+const jobCachedBadge = document.getElementById("job-cached-badge");
+const jobPercent = document.getElementById("job-percent");
+const jobInspectedTitle = document.getElementById("job-inspected-title");
+const jobStageLabel = document.getElementById("job-stage-label");
+const jobUpdatedAt = document.getElementById("job-updated-at");
+const jobProgressTrack = document.getElementById("job-progress-track");
+const jobProgressFill = document.getElementById("job-progress-fill");
+const jobChatReadyBadge = document.getElementById("job-chat-ready-badge");
+const jobPreparingLabel = document.getElementById("job-preparing-label");
+const jobErrorMsg = document.getElementById("job-error-msg");
+const jobPollErrorBox = document.getElementById("job-poll-error-box");
+const jobPollErrorText = document.getElementById("job-poll-error-text");
+const jobRetryPollBtn = document.getElementById("job-retry-poll-btn");
+const jobReanalyzeBtn = document.getElementById("job-reanalyze-btn");
+const jobStopPollBtn = document.getElementById("job-stop-poll-btn");
+const jobDismissBtn = document.getElementById("job-dismiss-btn");
+
 // Saved sessions elements
 const sessionsCountBadge = document.getElementById("sessions-count-badge");
 const refreshSessionsBtn = document.getElementById("refresh-sessions-btn");
@@ -68,8 +146,8 @@ let sessionsRequestSequence = 0;
 let settingsFeedbackTimer = null;
 let refreshFeedbackTimer = null;
 const deletingSessionIds = new Set();
-/** @type {Map<number, { busy: boolean, tone: string, message: string, sessionId: string | null, jobId: string | null, status: string | null }>} */
-const tabActionStates = new Map();
+/** @type {Map<number, object>} */
+const tabJobStates = new Map();
 
 function createEmptyVideoState() {
   return {
@@ -83,6 +161,38 @@ function createEmptyVideoState() {
     paused: true,
     visibleArea: 0,
     isIframe: false,
+  };
+}
+
+function createEmptyTabJobState() {
+  return {
+    submitting: false,
+    sessionId: null,
+    jobId: null,
+    jobType: null,
+    status: null,
+    stage: null,
+    progressPct: 0,
+    chatReady: false,
+    chatReadyRefreshed: false,
+    terminalRefreshed: false,
+    cached: false,
+    errorMessage: null,
+    updatedAt: null,
+    pollError: null,
+    pollFailures: 0,
+    polling: false,
+    pollTimerId: null,
+    pollToken: 0,
+    bannerTone: null,
+    bannerMessage: "",
+    loginRequired: false,
+    loginRequiredMessage: "",
+    modeBNoteVisible: false,
+    ingestionMode: null,
+    inspectedSessionTitle: null,
+    analyzePayload: null,
+    canonicalKey: null,
   };
 }
 
@@ -105,6 +215,55 @@ function isValidHttpUrl(url) {
 
 function hasConfiguredToken() {
   return typeof clientToken === "string" && clientToken.trim().length > 0;
+}
+
+function normalizeStatus(status) {
+  return typeof status === "string" ? status.trim().toLowerCase() : "";
+}
+
+function isTerminalStatus(status) {
+  return TERMINAL_STATUSES.has(normalizeStatus(status));
+}
+
+function isNonTerminalStatus(status) {
+  return NON_TERMINAL_STATUSES.has(normalizeStatus(status));
+}
+
+function clampProgressPct(pct, status) {
+  if (typeof pct === "number" && Number.isFinite(pct)) {
+    return Math.max(0, Math.min(100, Math.round(pct)));
+  }
+  const norm = normalizeStatus(status);
+  if (norm === "indexed" || norm === "partial") {
+    return 100;
+  }
+  return 0;
+}
+
+function formatStageLabel(stage, fallbackStatus = "") {
+  const raw =
+    typeof stage === "string" && stage.trim()
+      ? stage.trim()
+      : typeof fallbackStatus === "string" && fallbackStatus.trim()
+        ? fallbackStatus.trim()
+        : "queued";
+
+  const key = raw.toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(STAGE_LABELS, key)) {
+    return STAGE_LABELS[key];
+  }
+
+  return raw
+    .split(/[_-]+/)
+    .filter(Boolean)
+    .map((part) => {
+      const lower = part.toLowerCase();
+      if (UPPERCASE_STAGE_ACRONYMS.has(lower)) {
+        return lower.toUpperCase();
+      }
+      return lower.charAt(0).toUpperCase() + lower.slice(1);
+    })
+    .join(" ");
 }
 
 function formatTimestamp(seconds) {
@@ -159,21 +318,35 @@ function getSourceBadgeText(videoState) {
 }
 
 function getStatusBadgeClass(status) {
-  switch (String(status || "").toLowerCase()) {
+  switch (normalizeStatus(status)) {
     case "indexed":
     case "ready":
       return "badge-ok";
-    case "partial":
     case "queued":
     case "ingesting":
     case "analyzing":
     case "processing":
     case "rendering":
+      return "badge-active";
+    case "partial":
       return "badge-warn";
     case "failed":
       return "badge-offline";
     default:
       return "badge-idle";
+  }
+}
+
+function getProgressFillClass(status) {
+  switch (normalizeStatus(status)) {
+    case "indexed":
+      return "is-complete";
+    case "partial":
+      return "is-partial";
+    case "failed":
+      return "is-failed";
+    default:
+      return "is-active";
   }
 }
 
@@ -187,6 +360,9 @@ function formatApiErrorMessage(err, context = "request") {
   }
   if (context === "analyze" && (status === 403 || code === "LOGIN_REQUIRED")) {
     return "Login required to fetch this video offline (403 LOGIN_REQUIRED). Live capture fallback (Mode B) will handle this in a later phase.";
+  }
+  if (context === "session_detail" && status === 404) {
+    return "Session not found (404). It may have been deleted.";
   }
   if (status === 404 || status === 501) {
     return `Endpoint not available on ${normalizeBackendUrl(backendUrl)} yet (HTTP ${status}).`;
@@ -210,61 +386,369 @@ function openSettingsAndFocusToken() {
   clientTokenInput.focus();
 }
 
-function getTabActionState(tabId) {
+function getTabJobState(tabId) {
   if (typeof tabId !== "number") {
     return null;
   }
-  return tabActionStates.get(tabId) || null;
+  return tabJobStates.get(tabId) || null;
 }
 
-function renderActiveTabActionState() {
-  const actionState = getTabActionState(activeTabId);
-
-  if (!actionState || !actionState.message) {
-    analyzeBanner.textContent = "";
-    analyzeBanner.className = "notice notice-info hidden";
-  } else {
-    const toneClass =
-      actionState.tone === "success"
-        ? "notice-success"
-        : actionState.tone === "warning"
-          ? "notice-amber"
-          : actionState.tone === "error"
-            ? "notice-error"
-            : "notice-info";
-    analyzeBanner.textContent = actionState.message;
-    analyzeBanner.className = `notice ${toneClass}`;
-  }
-
-  const isBusy = Boolean(actionState && actionState.busy);
-  analyzeBtn.textContent = isBusy ? "Analyzing..." : "Analyze Full Video";
-  updateAnalyzeButton();
-}
-
-function setTabActionState(tabId, nextState) {
-  if (typeof tabId !== "number") {
+function stopPollingForTab(tabId) {
+  const state = getTabJobState(tabId);
+  if (!state) {
     return;
   }
-  if (!nextState) {
-    tabActionStates.delete(tabId);
-  } else {
-    tabActionStates.set(tabId, nextState);
+  state.pollToken += 1;
+  if (state.pollTimerId !== null) {
+    clearTimeout(state.pollTimerId);
+    state.pollTimerId = null;
   }
+  state.polling = false;
+}
+
+function stopAllPolling() {
+  for (const tabId of tabJobStates.keys()) {
+    stopPollingForTab(tabId);
+  }
+}
+
+function scheduleNextPoll(tabId, expectedToken) {
+  const state = getTabJobState(tabId);
+  if (!state || !state.polling || state.pollToken !== expectedToken) {
+    return;
+  }
+  if (state.pollTimerId !== null) {
+    clearTimeout(state.pollTimerId);
+  }
+  state.pollTimerId = setTimeout(() => {
+    state.pollTimerId = null;
+    pollJobOnce(tabId, expectedToken);
+  }, POLL_INTERVAL_MS);
+}
+
+async function pollJobOnce(tabId, expectedToken) {
+  const state = getTabJobState(tabId);
+  if (
+    !state ||
+    !state.polling ||
+    state.pollToken !== expectedToken ||
+    !state.jobId
+  ) {
+    return;
+  }
+
+  if (!hasConfiguredToken()) {
+    stopPollingForTab(tabId);
+    state.pollError = "Missing X-TG-Client-Token. Check your token in Settings.";
+    if (tabId === activeTabId) {
+      renderActiveTabJobState();
+    }
+    return;
+  }
+
+  try {
+    const job = await api.getJobStatus(backendUrl, clientToken, state.jobId);
+    const latest = getTabJobState(tabId);
+    if (!latest || latest.pollToken !== expectedToken) {
+      return;
+    }
+
+    latest.pollFailures = 0;
+    latest.pollError = null;
+
+    let shouldRefreshSessions = false;
+
+    if (job && typeof job === "object") {
+      if (typeof job.session_id === "string" && job.session_id) {
+        latest.sessionId = job.session_id;
+      }
+      if (typeof job.job_type === "string" && job.job_type) {
+        latest.jobType = job.job_type;
+      }
+      if (typeof job.status === "string" && job.status) {
+        latest.status = normalizeStatus(job.status);
+      }
+      if (typeof job.stage === "string") {
+        latest.stage = job.stage;
+      }
+      latest.progressPct = clampProgressPct(job.progress_pct, latest.status);
+      latest.updatedAt = typeof job.updated_at === "string" ? job.updated_at : latest.updatedAt;
+      latest.errorMessage =
+        typeof job.error_message === "string" && job.error_message.trim()
+          ? job.error_message.trim()
+          : null;
+
+      const nextChatReady = Boolean(job.chat_ready);
+      if (nextChatReady && !latest.chatReadyRefreshed) {
+        latest.chatReadyRefreshed = true;
+        shouldRefreshSessions = true;
+      }
+      latest.chatReady = nextChatReady;
+    }
+
+    if (isTerminalStatus(latest.status)) {
+      stopPollingForTab(tabId);
+      if (latest.status === "indexed" || latest.status === "partial") {
+        latest.progressPct = 100;
+      }
+      if (!latest.terminalRefreshed) {
+        latest.terminalRefreshed = true;
+        shouldRefreshSessions = true;
+      }
+    } else {
+      scheduleNextPoll(tabId, expectedToken);
+    }
+
+    if (tabId === activeTabId) {
+      renderActiveTabJobState();
+    }
+
+    if (shouldRefreshSessions) {
+      loadSessions();
+    }
+  } catch (err) {
+    const latest = getTabJobState(tabId);
+    if (!latest || latest.pollToken !== expectedToken) {
+      return;
+    }
+
+    latest.pollFailures += 1;
+    if (latest.pollFailures >= MAX_CONSECUTIVE_POLL_FAILURES) {
+      stopPollingForTab(tabId);
+      latest.pollError = formatApiErrorMessage(err, "poll");
+    } else {
+      scheduleNextPoll(tabId, expectedToken);
+    }
+
+    if (tabId === activeTabId) {
+      renderActiveTabJobState();
+    }
+  }
+}
+
+function startPollingForTab(tabId) {
+  const state = getTabJobState(tabId);
+  if (!state || !state.jobId) {
+    return;
+  }
+  stopPollingForTab(tabId);
+  state.polling = true;
+  state.pollFailures = 0;
+  state.pollError = null;
+  const token = state.pollToken;
+
   if (tabId === activeTabId) {
-    renderActiveTabActionState();
+    renderActiveTabJobState();
   }
+
+  pollJobOnce(tabId, token);
+}
+
+function isSameVideoAsActiveJob(jobState) {
+  if (!jobState || !currentVideoState.hasVideo) {
+    return false;
+  }
+  if (jobState.canonicalKey && currentVideoState.canonicalKey) {
+    return jobState.canonicalKey === currentVideoState.canonicalKey;
+  }
+  if (jobState.analyzePayload && currentVideoState.pageUrl) {
+    return jobState.analyzePayload.url === currentVideoState.pageUrl;
+  }
+  return true;
+}
+
+function clearStaleTabStateOnVideoSwitch(tabId, nextVideoState) {
+  const state = getTabJobState(tabId);
+  if (!state) {
+    return;
+  }
+  const nextKey =
+    nextVideoState &&
+    typeof nextVideoState.canonicalKey === "string" &&
+    nextVideoState.canonicalKey
+      ? nextVideoState.canonicalKey
+      : null;
+  const prevKey =
+    typeof state.canonicalKey === "string" && state.canonicalKey
+      ? state.canonicalKey
+      : null;
+
+  if (!nextKey || !prevKey || nextKey === prevKey) {
+    return;
+  }
+
+  // Do not dismiss an explicitly inspected session on same-video play/pause updates.
+  if (
+    tabId === activeTabId &&
+    state.inspectedSessionTitle &&
+    currentVideoState.canonicalKey === nextKey
+  ) {
+    return;
+  }
+
+  stopPollingForTab(tabId);
+  tabJobStates.delete(tabId);
 }
 
 function updateAnalyzeButton() {
-  const actionState = getTabActionState(activeTabId);
-  const isBusy = Boolean(actionState && actionState.busy);
+  const jobState = getTabJobState(activeTabId);
+  const isSubmitting = Boolean(jobState && jobState.submitting);
+  const isPollingSameVideo = Boolean(
+    jobState && jobState.polling && isSameVideoAsActiveJob(jobState)
+  );
   const canAnalyze = Boolean(
     currentVideoState.hasVideo &&
       !currentVideoState.isAdPlaying &&
       consentAccepted &&
-      !isBusy
+      !isSubmitting &&
+      !isPollingSameVideo
   );
   analyzeBtn.disabled = !canAnalyze;
+  analyzeBtn.textContent = isSubmitting ? "Starting..." : "Analyze Full Video";
+}
+
+function renderActiveTabJobState() {
+  const jobState = getTabJobState(activeTabId);
+
+  // Action banner (used for missing-token, 403 LOGIN_REQUIRED, or analyze submission errors)
+  if (!jobState || !jobState.bannerMessage) {
+    analyzeBanner.textContent = "";
+    analyzeBanner.className = "notice notice-info hidden";
+  } else {
+    const toneClass =
+      jobState.bannerTone === "warning"
+        ? "notice-amber"
+        : jobState.bannerTone === "error"
+          ? "notice-error"
+          : jobState.bannerTone === "success"
+            ? "notice-success"
+            : "notice-info";
+    analyzeBanner.textContent = jobState.bannerMessage;
+    analyzeBanner.className = `notice ${toneClass}`;
+  }
+
+  // Dedicated 403 LOGIN_REQUIRED (Mode B) callout card
+  if (jobState && jobState.loginRequired) {
+    const defaultLoginDesc =
+      "Offline Mode A analysis could not access this login-protected player. Mode B Live Capture will be needed to capture audio and frames directly from the tab.";
+    loginRequiredDesc.textContent = jobState.loginRequiredMessage
+      ? `${defaultLoginDesc} (${jobState.loginRequiredMessage})`
+      : defaultLoginDesc;
+
+    if (jobState.modeBNoteVisible) {
+      loginRequiredNote.textContent =
+        "Mode B Live Capture is scheduled for Phase 6. For now, try a public or unlisted video.";
+      loginRequiredNote.classList.remove("hidden");
+    } else {
+      loginRequiredNote.textContent = "";
+      loginRequiredNote.classList.add("hidden");
+    }
+
+    loginRequiredCard.classList.remove("hidden");
+  } else {
+    loginRequiredNote.textContent = "";
+    loginRequiredNote.classList.add("hidden");
+    loginRequiredCard.classList.add("hidden");
+  }
+
+  // Job Progress Panel
+  const hasJobData = Boolean(
+    jobState && !jobState.loginRequired && (jobState.status || jobState.jobId || jobState.cached)
+  );
+
+  if (!hasJobData) {
+    jobProgressPanel.classList.add("hidden");
+    updateAnalyzeButton();
+    return;
+  }
+
+  const normStatus = normalizeStatus(jobState.status) || "queued";
+  const pct = clampProgressPct(jobState.progressPct, normStatus);
+
+  jobStatusPill.textContent = normStatus.toUpperCase();
+  jobStatusPill.className = `badge ${getStatusBadgeClass(normStatus)}`;
+
+  if (jobState.ingestionMode) {
+    jobModeBadge.textContent = jobState.ingestionMode;
+    jobModeBadge.classList.remove("hidden");
+  } else {
+    jobModeBadge.classList.add("hidden");
+  }
+
+  if (jobState.cached) {
+    jobCachedBadge.classList.remove("hidden");
+  } else {
+    jobCachedBadge.classList.add("hidden");
+  }
+
+  if (jobState.inspectedSessionTitle) {
+    jobInspectedTitle.textContent = jobState.inspectedSessionTitle;
+    jobInspectedTitle.classList.remove("hidden");
+  } else {
+    jobInspectedTitle.textContent = "";
+    jobInspectedTitle.classList.add("hidden");
+  }
+
+  jobPercent.textContent = `${pct}%`;
+  jobStageLabel.textContent = formatStageLabel(jobState.stage, normStatus);
+  const updatedText = formatUpdatedAt(jobState.updatedAt);
+  jobUpdatedAt.textContent = updatedText ? `Updated ${updatedText}` : "";
+
+  jobProgressTrack.setAttribute("aria-valuenow", String(pct));
+  jobProgressFill.style.width = `${pct}%`;
+  jobProgressFill.className = `progress-fill ${getProgressFillClass(normStatus)}`;
+
+  if (jobState.chatReady) {
+    jobChatReadyBadge.classList.remove("hidden");
+    jobPreparingLabel.classList.add("hidden");
+  } else if (isNonTerminalStatus(normStatus)) {
+    jobChatReadyBadge.classList.add("hidden");
+    jobPreparingLabel.classList.remove("hidden");
+  } else {
+    jobChatReadyBadge.classList.add("hidden");
+    jobPreparingLabel.classList.add("hidden");
+  }
+
+  if (jobState.errorMessage && (normStatus === "failed" || normStatus === "partial")) {
+    jobErrorMsg.textContent = jobState.errorMessage;
+    jobErrorMsg.classList.remove("hidden");
+  } else {
+    jobErrorMsg.textContent = "";
+    jobErrorMsg.classList.add("hidden");
+  }
+
+  if (jobState.pollError) {
+    jobPollErrorText.textContent = `Polling paused after ${MAX_CONSECUTIVE_POLL_FAILURES} failures: ${jobState.pollError}`;
+    jobPollErrorBox.classList.remove("hidden");
+  } else {
+    jobPollErrorText.textContent = "";
+    jobPollErrorBox.classList.add("hidden");
+  }
+
+  const showReanalyze = Boolean(
+    (jobState.cached || isTerminalStatus(normStatus)) && !jobState.submitting
+  );
+  if (showReanalyze) {
+    jobReanalyzeBtn.disabled = !hasConfiguredToken() || !consentAccepted || jobState.submitting;
+    jobReanalyzeBtn.classList.remove("hidden");
+  } else {
+    jobReanalyzeBtn.classList.add("hidden");
+  }
+
+  if (jobState.polling) {
+    jobStopPollBtn.classList.remove("hidden");
+    jobDismissBtn.classList.add("hidden");
+  } else {
+    jobStopPollBtn.classList.add("hidden");
+    if (!jobState.submitting) {
+      jobDismissBtn.classList.remove("hidden");
+    } else {
+      jobDismissBtn.classList.add("hidden");
+    }
+  }
+
+  jobProgressPanel.classList.remove("hidden");
+  updateAnalyzeButton();
 }
 
 function renderVideoState(state) {
@@ -305,7 +789,7 @@ function renderVideoState(state) {
     videoEmptyView.classList.remove("hidden");
   }
 
-  renderActiveTabActionState();
+  renderActiveTabJobState();
 }
 
 function showSettingsFeedback(text, isError = false) {
@@ -353,7 +837,7 @@ function updateConsentUI() {
   } else {
     consentBanner.classList.remove("hidden");
   }
-  updateAnalyzeButton();
+  renderActiveTabJobState();
 }
 
 function clearElementChildren(el) {
@@ -377,7 +861,18 @@ function createSessionItemElement(item) {
   const isDeleting = Boolean(sessionId && deletingSessionIds.has(sessionId));
 
   const li = document.createElement("li");
-  li.className = "session-item";
+  li.className = sessionId ? "session-item is-clickable" : "session-item";
+  if (sessionId) {
+    li.setAttribute("tabindex", "0");
+    li.setAttribute("role", "button");
+    li.addEventListener("click", () => handleInspectSession(sessionId));
+    li.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        handleInspectSession(sessionId);
+      }
+    });
+  }
 
   const top = document.createElement("div");
   top.className = "session-top";
@@ -422,15 +917,34 @@ function createSessionItemElement(item) {
   const updatedText = formatUpdatedAt(item.updated_at);
   updatedEl.textContent = updatedText ? `Updated ${updatedText}` : "";
 
+  const actions = document.createElement("div");
+  actions.className = "session-actions";
+
+  const viewBtn = document.createElement("button");
+  viewBtn.type = "button";
+  viewBtn.className = "btn-secondary btn-compact";
+  viewBtn.disabled = !sessionId || isDeleting;
+  viewBtn.textContent = "View";
+  viewBtn.addEventListener("click", (event) => {
+    event.stopPropagation();
+    handleInspectSession(sessionId);
+  });
+
   const deleteBtn = document.createElement("button");
   deleteBtn.type = "button";
   deleteBtn.className = "btn-danger btn-compact";
   deleteBtn.disabled = !sessionId || isDeleting;
   deleteBtn.textContent = isDeleting ? "Deleting..." : "Delete";
-  deleteBtn.addEventListener("click", () => handleDeleteSession(sessionId, deleteBtn));
+  deleteBtn.addEventListener("click", (event) => {
+    event.stopPropagation();
+    handleDeleteSession(sessionId, deleteBtn);
+  });
+
+  actions.appendChild(viewBtn);
+  actions.appendChild(deleteBtn);
 
   footer.appendChild(updatedEl);
-  footer.appendChild(deleteBtn);
+  footer.appendChild(actions);
 
   li.appendChild(top);
   li.appendChild(meta);
@@ -510,6 +1024,100 @@ async function loadSessions() {
   }
 }
 
+async function handleInspectSession(sessionId) {
+  if (!sessionId || !hasConfiguredToken()) {
+    return;
+  }
+
+  const targetTabId = activeTabId;
+  if (typeof targetTabId !== "number") {
+    return;
+  }
+
+  clearSessionsError();
+
+  try {
+    const detail = await api.getSessionDetail(backendUrl, clientToken, sessionId);
+    if (!detail || typeof detail !== "object") {
+      throw new Error("Empty session detail response.");
+    }
+
+    stopPollingForTab(targetTabId);
+    const prevState = getTabJobState(targetTabId);
+    const nextPollToken = (prevState ? prevState.pollToken : 0) + 1;
+
+    const status = normalizeStatus(detail.status) || "indexed";
+    const nextState = createEmptyTabJobState();
+    nextState.pollToken = nextPollToken;
+    nextState.sessionId =
+      typeof detail.session_id === "string" && detail.session_id
+        ? detail.session_id
+        : sessionId;
+    nextState.canonicalKey =
+      typeof detail.canonical_key === "string" && detail.canonical_key
+        ? detail.canonical_key
+        : null;
+    nextState.status = status;
+    nextState.stage =
+      typeof detail.stage === "string" && detail.stage ? detail.stage : status;
+    nextState.progressPct = clampProgressPct(detail.progress_pct, status);
+    nextState.chatReady = Boolean(detail.chat_ready);
+    nextState.ingestionMode =
+      typeof detail.ingestion_mode === "string" && detail.ingestion_mode
+        ? detail.ingestion_mode
+        : null;
+    nextState.updatedAt =
+      typeof detail.updated_at === "string" ? detail.updated_at : null;
+    nextState.jobId =
+      typeof detail.job_id === "string" && detail.job_id ? detail.job_id : null;
+    nextState.inspectedSessionTitle =
+      typeof detail.title === "string" && detail.title.trim()
+        ? detail.title.trim()
+        : null;
+    nextState.errorMessage =
+      typeof detail.error_message === "string" && detail.error_message.trim()
+        ? detail.error_message.trim()
+        : null;
+    nextState.analyzePayload =
+      typeof detail.url === "string" && detail.url
+        ? {
+            url: detail.url,
+            title: nextState.inspectedSessionTitle,
+            duration_sec:
+              typeof detail.duration_sec === "number" &&
+              Number.isFinite(detail.duration_sec)
+                ? Math.floor(detail.duration_sec)
+                : null,
+            language:
+              typeof detail.language === "string" && detail.language
+                ? detail.language
+                : "en",
+            mode: "auto",
+            force_reanalyze: false,
+          }
+        : null;
+    if (isTerminalStatus(status)) {
+      nextState.terminalRefreshed = true;
+    }
+
+    tabJobStates.set(targetTabId, nextState);
+
+    if (nextState.jobId && isNonTerminalStatus(status)) {
+      if (targetTabId === activeTabId) {
+        renderActiveTabJobState();
+      }
+      startPollingForTab(targetTabId);
+      return;
+    }
+
+    if (targetTabId === activeTabId) {
+      renderActiveTabJobState();
+    }
+  } catch (err) {
+    showSessionsError(formatApiErrorMessage(err, "session_detail"));
+  }
+}
+
 async function handleDeleteSession(sessionId, buttonEl) {
   if (!sessionId || !hasConfiguredToken() || deletingSessionIds.has(sessionId)) {
     return;
@@ -525,6 +1133,17 @@ async function handleDeleteSession(sessionId, buttonEl) {
   try {
     await api.deleteSession(backendUrl, clientToken, sessionId);
     deletingSessionIds.delete(sessionId);
+
+    for (const [tabId, jobState] of Array.from(tabJobStates.entries())) {
+      if (jobState && jobState.sessionId === sessionId) {
+        stopPollingForTab(tabId);
+        tabJobStates.delete(tabId);
+        if (tabId === activeTabId) {
+          renderActiveTabJobState();
+        }
+      }
+    }
+
     await loadSessions();
   } catch (err) {
     deletingSessionIds.delete(sessionId);
@@ -536,118 +1155,206 @@ async function handleDeleteSession(sessionId, buttonEl) {
   }
 }
 
-async function handleAnalyzeVideo() {
-  if (!currentVideoState.hasVideo || currentVideoState.isAdPlaying || !consentAccepted) {
-    return;
-  }
-
-  const targetTabId = activeTabId;
+async function startAnalyzeForTab(targetTabId, { forceReanalyze = false } = {}) {
   if (typeof targetTabId !== "number") {
     return;
   }
 
+  const prevState = getTabJobState(targetTabId);
+
+  if (!consentAccepted) {
+    return;
+  }
+
   if (!hasConfiguredToken()) {
-    setTabActionState(targetTabId, {
-      busy: false,
-      tone: "warning",
-      message: "Set X-TG-Client-Token in Settings before analyzing videos.",
-      sessionId: null,
-      jobId: null,
-      status: null,
-    });
+    stopPollingForTab(targetTabId);
+    const nextState = prevState || createEmptyTabJobState();
+    nextState.submitting = false;
+    nextState.bannerTone = "warning";
+    nextState.bannerMessage = "Set X-TG-Client-Token in Settings before analyzing videos.";
+    tabJobStates.set(targetTabId, nextState);
+    if (targetTabId === activeTabId) {
+      renderActiveTabJobState();
+    }
     openSettingsAndFocusToken();
     return;
   }
 
-  const videoUrl = currentVideoState.pageUrl;
-  if (!videoUrl) {
-    setTabActionState(targetTabId, {
-      busy: false,
-      tone: "error",
-      message: "Cannot analyze: detected video has no page URL.",
-      sessionId: null,
-      jobId: null,
-      status: null,
-    });
-    return;
+  let payload = null;
+  let canonicalKey = null;
+
+  if (forceReanalyze && prevState && prevState.analyzePayload) {
+    payload = { ...prevState.analyzePayload, force_reanalyze: true };
+    canonicalKey = prevState.canonicalKey;
+  } else {
+    if (!currentVideoState.hasVideo || currentVideoState.isAdPlaying) {
+      return;
+    }
+    const videoUrl = currentVideoState.pageUrl;
+    if (!videoUrl) {
+      stopPollingForTab(targetTabId);
+      const errState = createEmptyTabJobState();
+      errState.bannerTone = "error";
+      errState.bannerMessage = "Cannot analyze: detected video has no page URL.";
+      tabJobStates.set(targetTabId, errState);
+      if (targetTabId === activeTabId) {
+        renderActiveTabJobState();
+      }
+      return;
+    }
+    payload = {
+      url: videoUrl,
+      title:
+        currentVideoState.title && currentVideoState.title.trim()
+          ? currentVideoState.title.trim()
+          : null,
+      duration_sec:
+        typeof currentVideoState.durationSec === "number" &&
+        Number.isFinite(currentVideoState.durationSec)
+          ? Math.floor(currentVideoState.durationSec)
+          : null,
+      language: "en",
+      mode: "auto",
+      force_reanalyze: Boolean(forceReanalyze),
+    };
+    canonicalKey = currentVideoState.canonicalKey || videoUrl;
   }
 
-  const payload = {
-    url: videoUrl,
-    title:
-      currentVideoState.title && currentVideoState.title.trim()
-        ? currentVideoState.title.trim()
-        : null,
-    duration_sec:
-      typeof currentVideoState.durationSec === "number" &&
-      Number.isFinite(currentVideoState.durationSec)
-        ? Math.floor(currentVideoState.durationSec)
-        : null,
-    language: "en",
-    mode: "auto",
-    force_reanalyze: false,
-  };
+  // Cancel any prior poll loop for this tab before starting a new analyze request.
+  stopPollingForTab(targetTabId);
+  const nextPollToken = (prevState ? prevState.pollToken : 0) + 1;
 
-  setTabActionState(targetTabId, {
-    busy: true,
-    tone: "info",
-    message: "Submitting video for analysis...",
-    sessionId: null,
-    jobId: null,
-    status: "submitting",
-  });
+  const jobState = createEmptyTabJobState();
+  jobState.submitting = true;
+  jobState.status = "queued";
+  jobState.stage = "queued";
+  jobState.pollToken = nextPollToken;
+  jobState.analyzePayload = payload;
+  jobState.canonicalKey = canonicalKey;
+  jobState.bannerTone = "info";
+  jobState.bannerMessage = forceReanalyze
+    ? "Starting fresh re-analysis..."
+    : "Submitting video for analysis...";
+  tabJobStates.set(targetTabId, jobState);
+
+  if (targetTabId === activeTabId) {
+    renderActiveTabJobState();
+  }
 
   try {
     const result = await api.analyzeSession(backendUrl, clientToken, payload);
-    const sessionId = result && typeof result.session_id === "string" ? result.session_id : null;
-    const jobId = result && typeof result.job_id === "string" ? result.job_id : null;
-    const initialStatus = result && typeof result.status === "string" ? result.status : "queued";
-    const isCached = Boolean(result && result.cached);
-
-    let message = isCached
-      ? `Session ready from cache (${initialStatus}).`
-      : `Analysis ${initialStatus}${sessionId ? ` (session ${sessionId.slice(0, 8)}...)` : ""}.`;
-    let resolvedStatus = initialStatus;
-
-    if (jobId) {
-      try {
-        const job = await api.getJobStatus(backendUrl, clientToken, jobId);
-        if (job && typeof job === "object") {
-          resolvedStatus =
-            typeof job.status === "string" && job.status ? job.status : resolvedStatus;
-          const progress =
-            typeof job.progress_pct === "number" && Number.isFinite(job.progress_pct)
-              ? ` · ${Math.round(job.progress_pct)}%`
-              : "";
-          const stage = typeof job.stage === "string" && job.stage ? ` (${job.stage})` : "";
-          const readyNote = job.chat_ready ? " · chat ready" : "";
-          message = `Job ${resolvedStatus}${stage}${progress}${readyNote}`;
-        }
-      } catch {
-        // Keep the initial analyze success message if the single job check fails.
-      }
+    const current = getTabJobState(targetTabId);
+    if (!current || current.pollToken !== nextPollToken) {
+      return;
     }
 
-    setTabActionState(targetTabId, {
-      busy: false,
-      tone: "success",
-      message,
-      sessionId,
-      jobId,
-      status: resolvedStatus,
-    });
+    current.submitting = false;
+    current.bannerTone = null;
+    current.bannerMessage = "";
+    current.sessionId =
+      result && typeof result.session_id === "string" ? result.session_id : null;
+    current.jobId =
+      result && typeof result.job_id === "string" ? result.job_id : null;
+    current.status =
+      result && typeof result.status === "string"
+        ? normalizeStatus(result.status)
+        : "queued";
+    current.cached = Boolean(result && result.cached);
+    current.ingestionMode =
+      result && typeof result.ingestion_mode === "string" && result.ingestion_mode
+        ? result.ingestion_mode
+        : null;
+    current.canonicalKey =
+      (result && typeof result.canonical_key === "string" && result.canonical_key) ||
+      current.canonicalKey;
+    current.stage = current.status;
 
+    if (current.cached && (current.status === "indexed" || current.status === "partial")) {
+      current.progressPct = 100;
+      current.chatReady = true;
+      current.chatReadyRefreshed = true;
+      current.terminalRefreshed = true;
+      current.polling = false;
+      if (targetTabId === activeTabId) {
+        renderActiveTabJobState();
+      }
+      await loadSessions();
+      return;
+    }
+
+    if (current.cached && current.status === "failed") {
+      current.progressPct = clampProgressPct(null, "failed");
+      current.chatReady = false;
+      current.terminalRefreshed = true;
+      current.polling = false;
+      if (targetTabId === activeTabId) {
+        renderActiveTabJobState();
+      }
+      await loadSessions();
+      return;
+    }
+
+    if (current.jobId && isNonTerminalStatus(current.status)) {
+      if (targetTabId === activeTabId) {
+        renderActiveTabJobState();
+      }
+      startPollingForTab(targetTabId);
+      if (current.cached) {
+        loadSessions();
+      }
+      return;
+    }
+
+    if (isTerminalStatus(current.status)) {
+      current.progressPct = clampProgressPct(null, current.status);
+      current.chatReady = current.status === "indexed" || current.status === "partial";
+      current.terminalRefreshed = true;
+    }
+
+    if (targetTabId === activeTabId) {
+      renderActiveTabJobState();
+    }
     await loadSessions();
   } catch (err) {
-    setTabActionState(targetTabId, {
-      busy: false,
-      tone: "error",
-      message: formatApiErrorMessage(err, "analyze"),
-      sessionId: null,
-      jobId: null,
-      status: null,
-    });
+    const current = getTabJobState(targetTabId);
+    if (!current || current.pollToken !== nextPollToken) {
+      return;
+    }
+    current.submitting = false;
+    current.status = null;
+    current.stage = null;
+    current.jobId = null;
+
+    const isLoginRequired =
+      Boolean(err) &&
+      ((err.status === 403 && err.code === "LOGIN_REQUIRED") ||
+        err.code === "LOGIN_REQUIRED");
+
+    if (isLoginRequired) {
+      current.bannerTone = null;
+      current.bannerMessage = "";
+      current.loginRequired = true;
+      current.loginRequiredMessage =
+        typeof err.message === "string" && err.message.trim()
+          ? err.message.trim()
+          : "";
+      current.modeBNoteVisible = false;
+    } else {
+      current.loginRequired = false;
+      current.loginRequiredMessage = "";
+      current.modeBNoteVisible = false;
+      current.bannerTone = "error";
+      current.bannerMessage = formatApiErrorMessage(err, "analyze");
+    }
+
+    if (targetTabId === activeTabId) {
+      renderActiveTabJobState();
+    }
   }
+}
+
+async function handleAnalyzeVideo() {
+  await startAnalyzeForTab(activeTabId, { forceReanalyze: false });
 }
 
 async function fetchTabVideoState(tabId, options = {}) {
@@ -731,7 +1438,7 @@ async function loadSettingsAndConsent() {
   } else {
     consentBanner.classList.add("hidden");
     openConsentModal();
-    updateAnalyzeButton();
+    renderActiveTabJobState();
   }
 }
 
@@ -755,6 +1462,7 @@ async function saveSettings() {
     backendUrlInput.value = normalizedUrl;
     consentBackendUrl.textContent = normalizedUrl;
     showSettingsFeedback("Saved", false);
+    renderActiveTabJobState();
     await loadSessions();
   } catch {
     showSettingsFeedback("Failed to save settings.", true);
@@ -864,7 +1572,59 @@ refreshVideoBtn.addEventListener("click", () => {
 });
 
 analyzeBtn.addEventListener("click", handleAnalyzeVideo);
+
+modeBBtn.addEventListener("click", () => {
+  if (typeof activeTabId !== "number") {
+    return;
+  }
+  const state = getTabJobState(activeTabId);
+  if (!state || !state.loginRequired) {
+    return;
+  }
+  state.modeBNoteVisible = true;
+  renderActiveTabJobState();
+});
+
+loginRequiredDismissBtn.addEventListener("click", () => {
+  if (typeof activeTabId !== "number") {
+    return;
+  }
+  stopPollingForTab(activeTabId);
+  tabJobStates.delete(activeTabId);
+  renderActiveTabJobState();
+});
+
+jobReanalyzeBtn.addEventListener("click", () => {
+  startAnalyzeForTab(activeTabId, { forceReanalyze: true });
+});
+
+jobStopPollBtn.addEventListener("click", () => {
+  if (typeof activeTabId !== "number") {
+    return;
+  }
+  stopPollingForTab(activeTabId);
+  renderActiveTabJobState();
+});
+
+jobDismissBtn.addEventListener("click", () => {
+  if (typeof activeTabId !== "number") {
+    return;
+  }
+  stopPollingForTab(activeTabId);
+  tabJobStates.delete(activeTabId);
+  renderActiveTabJobState();
+});
+
+jobRetryPollBtn.addEventListener("click", () => {
+  if (typeof activeTabId !== "number") {
+    return;
+  }
+  startPollingForTab(activeTabId);
+});
+
 checkBtn.addEventListener("click", checkBackend);
+
+window.addEventListener("beforeunload", stopAllPolling);
 
 chrome.tabs.onActivated.addListener((activeInfo) => {
   if (
@@ -875,13 +1635,16 @@ chrome.tabs.onActivated.addListener((activeInfo) => {
     return;
   }
   activeTabId = activeInfo.tabId;
-  renderActiveTabActionState();
+  renderActiveTabJobState();
   fetchTabVideoState(activeTabId);
 });
 
 chrome.runtime.onMessage.addListener((message) => {
   if (!message || message.type !== "TG_TAB_VIDEO_UPDATED") {
     return;
+  }
+  if (typeof message.tabId === "number") {
+    clearStaleTabStateOnVideoSwitch(message.tabId, message.videoState);
   }
   if (typeof activeTabId !== "number" || message.tabId !== activeTabId) {
     return;

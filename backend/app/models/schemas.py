@@ -69,3 +69,18 @@ class SessionDetail(SessionSummary):
     visual_frame_count: int
     pdfs: list[PdfSummary] = Field(default_factory=list)
     latest_job: JobStatusResponse | None = None
+
+
+class TranscriptSegmentResponse(BaseModel):
+    segment_id: str
+    start_sec: float
+    end_sec: float
+    text: str
+    source: str
+    confidence: float | None = None
+
+
+class SessionTranscriptResponse(BaseModel):
+    session_id: str
+    count: int
+    segments: list[TranscriptSegmentResponse]
