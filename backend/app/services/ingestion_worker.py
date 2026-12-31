@@ -7,6 +7,7 @@ from uuid import uuid4
 from app.core.config import get_settings
 from app.core.db import get_connection
 from app.providers.stt_groq import GroqSTTProvider
+from app.providers.vision_gemini import GeminiVisionProvider
 from app.services.audio_service import (
     LoginRequiredError,
     dedupe_overlapping_segments,
@@ -15,6 +16,13 @@ from app.services.audio_service import (
 )
 from app.services.canonical import canonicalize_url
 from app.services.caption_service import fetch_best_captions
+from app.services.visual_service import (
+    classify_dark_mode_and_preprocess,
+    dedupe_and_stabilize_frames,
+    download_video_for_frames,
+    extract_candidate_frames,
+    save_frame_crop,
+)
 
 
 def _update_progress(
@@ -91,6 +99,46 @@ def _save_transcript_segments(session_id: str, segments: list[dict[str, Any]]) -
         conn.close()
 
 
+def _save_visual_frame(session_id: str, frame_record: dict[str, Any]) -> None:
+    conn = get_connection()
+    try:
+        conn.execute(
+            """
+            INSERT INTO visual_frames (
+                id, session_id, timestamp_sec, frame_type, extractor,
+                content_text, confidence, low_confidence, crop_path
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                frame_record["id"],
+                session_id,
+                float(frame_record["timestamp_sec"]),
+                str(frame_record["frame_type"]),
+                str(frame_record["extractor"]),
+                str(frame_record.get("content_text") or ""),
+                float(frame_record["confidence"]),
+                1 if frame_record["low_confidence"] else 0,
+                str(frame_record["crop_path"]),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _clear_session_frames(session_id: str) -> None:
+    conn = get_connection()
+    try:
+        conn.execute("DELETE FROM visual_frames WHERE session_id = ?;", (session_id,))
+        conn.commit()
+    finally:
+        conn.close()
+
+    frames_session_dir = get_settings().resolved_frames_dir() / session_id
+    if frames_session_dir.exists() and frames_session_dir.is_dir():
+        shutil.rmtree(frames_session_dir, ignore_errors=True)
+
+
 def _transcribe_chunks(
     chunks: list[tuple[Path, float]],
     session_id: str,
@@ -102,13 +150,13 @@ def _transcribe_chunks(
     total = max(1, len(chunks))
 
     for idx, (chunk_path, offset_sec) in enumerate(chunks):
-        pct = 50 + int(((idx + 1) / total) * 35)
+        pct = 30 + int(((idx + 1) / total) * 18)
         _update_progress(
             session_id,
             job_id,
             status="ingesting",
             stage="transcribing_audio",
-            progress_pct=min(85, pct),
+            progress_pct=min(48, pct),
         )
         chunk_segments = asyncio.run(stt.transcribe(str(chunk_path)))
         for seg in chunk_segments:
@@ -128,9 +176,81 @@ def _transcribe_chunks(
     return deduped, detected_lang
 
 
+def _run_visual_stage(
+    session_id: str,
+    job_id: str,
+    url: str,
+    temp_session_dir: Path,
+) -> tuple[bool, str | None]:
+    """Run visual funnel + VLM extraction. Returns (ok, warning_message)."""
+    settings = get_settings()
+    if not settings.gemini_api_key.strip() and not settings.openrouter_api_key.strip():
+        return False, "No vision API key configured; kept transcript only."
+
+    _update_progress(
+        session_id,
+        job_id,
+        status="analyzing",
+        stage="extracting_frames",
+        progress_pct=55,
+    )
+
+    video_dir = temp_session_dir / "video"
+    candidates_dir = temp_session_dir / "candidates"
+    video_path = download_video_for_frames(url, video_dir)
+    candidates = extract_candidate_frames(video_path, candidates_dir)
+    kept = dedupe_and_stabilize_frames(candidates, max_frames=settings.max_visual_frames)
+
+    if not kept:
+        return True, None
+
+    _clear_session_frames(session_id)
+    vision = GeminiVisionProvider()
+    total = len(kept)
+    saved_count = 0
+
+    for idx, (_src_path, ts_sec, raw_frame) in enumerate(kept):
+        pct = 60 + int(((idx + 1) / total) * 35)
+        _update_progress(
+            session_id,
+            job_id,
+            status="analyzing",
+            stage="analyzing_frames",
+            progress_pct=min(95, pct),
+        )
+        processed, _is_dark = classify_dark_mode_and_preprocess(raw_frame)
+        frame_id = str(uuid4())
+        crop_path = save_frame_crop(processed, session_id=session_id, frame_id=frame_id)
+
+        result = asyncio.run(vision.extract_frame_content(str(crop_path)))
+        frame_type = str(result.get("frame_type") or "other").lower()
+        if frame_type == "talking_head":
+            crop_path.unlink(missing_ok=True)
+            continue
+
+        confidence = float(result.get("confidence", 0.5))
+        _save_visual_frame(
+            session_id,
+            {
+                "id": frame_id,
+                "timestamp_sec": ts_sec,
+                "frame_type": frame_type,
+                "extractor": result.get("extractor", "gemini_vlm"),
+                "content_text": result.get("content_text", ""),
+                "confidence": confidence,
+                "low_confidence": confidence < 0.65,
+                "crop_path": str(crop_path),
+            },
+        )
+        saved_count += 1
+
+    return True, None
+
+
 def run_ingestion_job(session_id: str, job_id: str, url: str, platform: str) -> None:
-    """Background Mode A ingestion worker (captions first, Groq Whisper fallback)."""
+    """Background Mode A worker: transcript first (progressive readiness), then visuals."""
     temp_session_dir = get_settings().resolved_temp_media_dir() / session_id
+    transcript_saved = False
     try:
         _update_progress(
             session_id,
@@ -154,14 +274,6 @@ def run_ingestion_job(session_id: str, job_id: str, url: str, platform: str) -> 
                 caption_result = fetch_best_captions(video_id)
                 if caption_result is not None:
                     segments, detected_lang = caption_result
-                    _update_progress(
-                        session_id,
-                        job_id,
-                        status="ingesting",
-                        stage="saving_transcript",
-                        progress_pct=85,
-                        language=detected_lang,
-                    )
 
         if segments is None:
             _update_progress(
@@ -169,7 +281,7 @@ def run_ingestion_job(session_id: str, job_id: str, url: str, platform: str) -> 
                 job_id,
                 status="ingesting",
                 stage="downloading_audio",
-                progress_pct=30,
+                progress_pct=25,
             )
             audio_path = download_audio(url, temp_session_dir)
 
@@ -178,7 +290,7 @@ def run_ingestion_job(session_id: str, job_id: str, url: str, platform: str) -> 
                 job_id,
                 status="ingesting",
                 stage="chunking_audio",
-                progress_pct=45,
+                progress_pct=30,
             )
             chunk_dir = temp_session_dir / "chunks"
             chunks = split_audio_chunks(audio_path, chunk_dir, chunk_sec=600, overlap_sec=5)
@@ -196,11 +308,46 @@ def run_ingestion_job(session_id: str, job_id: str, url: str, platform: str) -> 
             return
 
         _save_transcript_segments(session_id, segments)
+        transcript_saved = True
+        _update_progress(
+            session_id,
+            job_id,
+            status="analyzing",
+            stage="transcript_ready",
+            progress_pct=50,
+            language=detected_lang,
+        )
+
+        try:
+            ok, warning = _run_visual_stage(session_id, job_id, url, temp_session_dir)
+            if not ok:
+                _update_progress(
+                    session_id,
+                    job_id,
+                    status="partial",
+                    stage="transcript_only_partial",
+                    progress_pct=100,
+                    error_message=(warning or "Visual analysis skipped.")[:400],
+                    language=detected_lang,
+                )
+                return
+        except Exception as visual_exc:
+            _update_progress(
+                session_id,
+                job_id,
+                status="partial",
+                stage="transcript_only_partial",
+                progress_pct=100,
+                error_message=f"Visual analysis skipped: {str(visual_exc)[:340]}",
+                language=detected_lang,
+            )
+            return
+
         _update_progress(
             session_id,
             job_id,
             status="indexed",
-            stage="transcript_ready",
+            stage="completed",
             progress_pct=100,
             language=detected_lang,
         )
@@ -214,14 +361,24 @@ def run_ingestion_job(session_id: str, job_id: str, url: str, platform: str) -> 
             error_message="LOGIN_REQUIRED: Direct fetch blocked. Use Mode B Live Capture.",
         )
     except Exception as exc:
-        _update_progress(
-            session_id,
-            job_id,
-            status="failed",
-            stage="failed",
-            progress_pct=100,
-            error_message=str(exc)[:400],
-        )
+        if transcript_saved:
+            _update_progress(
+                session_id,
+                job_id,
+                status="partial",
+                stage="transcript_only_partial",
+                progress_pct=100,
+                error_message=f"Visual analysis skipped: {str(exc)[:340]}",
+            )
+        else:
+            _update_progress(
+                session_id,
+                job_id,
+                status="failed",
+                stage="failed",
+                progress_pct=100,
+                error_message=str(exc)[:400],
+            )
     finally:
         if temp_session_dir.exists():
             shutil.rmtree(temp_session_dir, ignore_errors=True)

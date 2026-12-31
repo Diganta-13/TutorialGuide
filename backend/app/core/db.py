@@ -48,7 +48,7 @@ CREATE TABLE IF NOT EXISTS visual_frames (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
     timestamp_sec REAL NOT NULL,
-    frame_type TEXT NOT NULL CHECK (frame_type IN ('slide', 'handwritten', 'diagram', 'code', 'storyboard')),
+    frame_type TEXT NOT NULL CHECK (frame_type IN ('slide', 'handwritten', 'math', 'diagram', 'code', 'storyboard', 'other')),
     extractor TEXT NOT NULL CHECK (extractor IN ('paddleocr', 'gemini_vlm', 'openrouter_vlm')),
     content_text TEXT,
     confidence REAL,
