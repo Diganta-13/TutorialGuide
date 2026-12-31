@@ -1,10 +1,12 @@
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response, status
+from fastapi.responses import FileResponse
 
 from app.core.security import verify_client_token
 from app.models.schemas import (
     AnalyzeSessionRequest,
     AnalyzeSessionResponse,
     SessionDetail,
+    SessionFramesResponse,
     SessionListResponse,
     SessionTranscriptResponse,
 )
@@ -98,6 +100,40 @@ def get_session_transcript(session_id: str) -> SessionTranscriptResponse:
             },
         )
     return transcript
+
+
+@router.get("/{session_id}/frames", response_model=SessionFramesResponse)
+def get_session_frames(session_id: str) -> SessionFramesResponse:
+    frames = session_service.get_session_frames(session_id)
+    if frames is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "error": {
+                    "code": "SESSION_NOT_FOUND",
+                    "message": f"Session '{session_id}' not found.",
+                    "details": None,
+                }
+            },
+        )
+    return frames
+
+
+@router.get("/{session_id}/frames/{frame_id}/image")
+def get_session_frame_image(session_id: str, frame_id: str) -> FileResponse:
+    image_path = session_service.get_frame_image_path(session_id, frame_id)
+    if image_path is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "error": {
+                    "code": "FRAME_NOT_FOUND",
+                    "message": f"Frame '{frame_id}' not found for session '{session_id}'.",
+                    "details": None,
+                }
+            },
+        )
+    return FileResponse(path=image_path, media_type="image/jpeg")
 
 
 @router.delete("/{session_id}")

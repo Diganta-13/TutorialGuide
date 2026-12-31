@@ -25,21 +25,31 @@ const STAGE_LABELS = {
   transcript_index: "Indexing Transcript",
   indexing_transcript: "Indexing Transcript",
   video_download: "Downloading Video",
+  visual_download: "Downloading Video",
   keyframes: "Extracting Keyframes",
+  extracting_frames: "Extracting Keyframes",
+  visual_extract: "Extracting Keyframes",
+  keyframe_extract: "Extracting Keyframes",
   storyboard: "Processing Storyboards",
+  storyboard_fallback: "Storyboard Fallback",
   dedup: "Filtering Frames",
   visual_filter: "Filtering Frames",
+  visual_dedup: "Deduplicating Slides",
+  deduplicating: "Deduplicating Slides",
   frame_router: "Routing Frames",
   ocr: "Slide OCR",
-  visual_ocr: "Slide OCR",
-  visual_vlm: "Visual VLM",
+  visual_ocr: "Running OCR",
+  paddleocr: "Running OCR",
+  visual_vlm: "Analyzing Visuals (VLM)",
+  analyzing_frames: "Analyzing Formulas & Diagrams",
   vlm: "Visual VLM",
-  indexing: "Indexing Content",
+  indexing: "Indexing",
   vector_index: "Indexing Vectors",
   finalizing: "Finalizing",
   indexed: "Completed",
   complete: "Completed",
   completed: "Completed",
+  transcript_only_partial: "Transcript Ready (Visuals Skipped)",
   partial: "Completed (Partial)",
   failed: "Failed",
 };
@@ -109,6 +119,24 @@ const jobProgressTrack = document.getElementById("job-progress-track");
 const jobProgressFill = document.getElementById("job-progress-fill");
 const jobChatReadyBadge = document.getElementById("job-chat-ready-badge");
 const jobPreparingLabel = document.getElementById("job-preparing-label");
+const jobSummaryStrip = document.getElementById("job-summary-strip");
+const jobTranscriptCount = document.getElementById("job-transcript-count");
+const jobVisualCount = document.getElementById("job-visual-count");
+const jobPartialNotice = document.getElementById("job-partial-notice");
+const jobPartialText = document.getElementById("job-partial-text");
+const jobPartialDetail = document.getElementById("job-partial-detail");
+const visualPreviewSection = document.getElementById("visual-preview-section");
+const visualPreviewToggleBtn = document.getElementById("visual-preview-toggle-btn");
+const visualLowConfBadge = document.getElementById("visual-low-conf-badge");
+const visualPreviewBody = document.getElementById("visual-preview-body");
+const visualFilterRow = document.getElementById("visual-filter-row");
+const visualFilterAllBtn = document.getElementById("visual-filter-all");
+const visualFilterLowConfBtn = document.getElementById("visual-filter-low-conf");
+const visualFilterFormulasBtn = document.getElementById("visual-filter-formulas");
+const visualPreviewLoading = document.getElementById("visual-preview-loading");
+const visualPreviewFallback = document.getElementById("visual-preview-fallback");
+const visualPreviewEmpty = document.getElementById("visual-preview-empty");
+const visualFramesList = document.getElementById("visual-frames-list");
 const jobErrorMsg = document.getElementById("job-error-msg");
 const jobPollErrorBox = document.getElementById("job-poll-error-box");
 const jobPollErrorText = document.getElementById("job-poll-error-text");
@@ -190,6 +218,19 @@ function createEmptyTabJobState() {
     loginRequiredMessage: "",
     modeBNoteVisible: false,
     ingestionMode: null,
+    platform: null,
+    transcriptSegmentCount: null,
+    visualFrameCount: null,
+    visualFrames: [],
+    visualFramesLoaded: false,
+    visualFramesLoading: false,
+    visualFramesUnavailable: false,
+    lowConfidenceCount: 0,
+    visualFilter: "all",
+    visualPreviewOpen: false,
+    expandedFrameIds: new Set(),
+    frameBlobUrls: new Map(),
+    pdfs: null,
     inspectedSessionTitle: null,
     analyzePayload: null,
     canonicalKey: null,
@@ -406,9 +447,24 @@ function stopPollingForTab(tabId) {
   state.polling = false;
 }
 
+function revokeFrameBlobUrls(jobState) {
+  if (!jobState || !(jobState.frameBlobUrls instanceof Map)) {
+    return;
+  }
+  for (const blobUrl of jobState.frameBlobUrls.values()) {
+    try {
+      URL.revokeObjectURL(blobUrl);
+    } catch {
+      // Ignore already-revoked blob URLs.
+    }
+  }
+  jobState.frameBlobUrls.clear();
+}
+
 function stopAllPolling() {
-  for (const tabId of tabJobStates.keys()) {
+  for (const [tabId, state] of tabJobStates.entries()) {
     stopPollingForTab(tabId);
+    revokeFrameBlobUrls(state);
   }
 }
 
@@ -424,6 +480,281 @@ function scheduleNextPoll(tabId, expectedToken) {
     state.pollTimerId = null;
     pollJobOnce(tabId, expectedToken);
   }, POLL_INTERVAL_MS);
+}
+
+function toNonNegativeIntOrNull(value) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    return null;
+  }
+  return Math.floor(value);
+}
+
+function formatCountLabel(prefix, count, singular, plural) {
+  const unit = count === 1 ? singular : plural;
+  return `${prefix}: ${count} ${unit}`;
+}
+
+const EXTRACTOR_LABELS = {
+  paddleocr: "PaddleOCR",
+  gemini_vlm: "Gemini VLM",
+  openrouter_vlm: "OpenRouter VLM",
+};
+const FORMULA_DIAGRAM_TYPES = new Set(["handwritten", "math", "diagram", "code"]);
+
+function formatExtractorLabel(extractor) {
+  const key = typeof extractor === "string" ? extractor.trim().toLowerCase() : "";
+  if (!key) {
+    return "";
+  }
+  if (Object.prototype.hasOwnProperty.call(EXTRACTOR_LABELS, key)) {
+    return EXTRACTOR_LABELS[key];
+  }
+  return formatStageLabel(key);
+}
+
+function formatConfidencePercent(confidence) {
+  if (typeof confidence !== "number" || !Number.isFinite(confidence) || confidence < 0) {
+    return null;
+  }
+  const pct = confidence <= 1 ? confidence * 100 : confidence;
+  return `${Math.max(0, Math.min(100, Math.round(pct)))}%`;
+}
+
+function resolveSafeFrameUrl(frame, baseUrl) {
+  if (!frame || typeof frame !== "object") {
+    return null;
+  }
+  const candidate =
+    typeof frame.image_url === "string" && frame.image_url.trim()
+      ? frame.image_url.trim()
+      : typeof frame.crop_url === "string" && frame.crop_url.trim()
+        ? frame.crop_url.trim()
+        : typeof frame.crop_path === "string" && frame.crop_path.trim()
+          ? frame.crop_path.trim()
+          : "";
+  if (!candidate || candidate.startsWith("//")) {
+    return null;
+  }
+  if (candidate.startsWith("/")) {
+    const root = normalizeBackendUrl(baseUrl);
+    if (!isValidHttpUrl(root)) {
+      return null;
+    }
+    try {
+      const resolved = new URL(candidate, `${root}/`);
+      return resolved.protocol === "http:" || resolved.protocol === "https:"
+        ? resolved.toString()
+        : null;
+    } catch {
+      return null;
+    }
+  }
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function extractFramesArray(payload) {
+  if (Array.isArray(payload)) {
+    return payload;
+  }
+  if (!payload || typeof payload !== "object") {
+    return null;
+  }
+  if (Array.isArray(payload.visual_frames)) {
+    return payload.visual_frames;
+  }
+  if (Array.isArray(payload.frames)) {
+    return payload.frames;
+  }
+  if (Array.isArray(payload.items)) {
+    return payload.items;
+  }
+  return null;
+}
+
+function normalizeVisualFrames(rawFrames) {
+  if (!Array.isArray(rawFrames)) {
+    return [];
+  }
+  return rawFrames
+    .filter((item) => item && typeof item === "object")
+    .map((item, idx) => ({
+      id:
+        typeof item.id === "string" && item.id
+          ? item.id
+          : typeof item.id === "number"
+            ? String(item.id)
+            : `frame-${idx}`,
+      timestamp_sec:
+        typeof item.timestamp_sec === "number" && Number.isFinite(item.timestamp_sec)
+          ? item.timestamp_sec
+          : null,
+      frame_type:
+        typeof item.frame_type === "string" && item.frame_type.trim()
+          ? item.frame_type.trim().toLowerCase()
+          : "slide",
+      extractor: typeof item.extractor === "string" ? item.extractor.trim() : "",
+      content_text: typeof item.content_text === "string" ? item.content_text : "",
+      confidence:
+        typeof item.confidence === "number" && Number.isFinite(item.confidence)
+          ? item.confidence
+          : null,
+      low_confidence: Boolean(item.low_confidence),
+      image_url: typeof item.image_url === "string" ? item.image_url : null,
+      crop_path: typeof item.crop_path === "string" ? item.crop_path : null,
+      crop_url: typeof item.crop_url === "string" ? item.crop_url : null,
+    }));
+}
+
+function filterVisualFrames(frames, filterName) {
+  const safeFrames = Array.isArray(frames) ? frames : [];
+  if (filterName === "low_confidence") {
+    return safeFrames.filter((frame) => frame.low_confidence === true);
+  }
+  if (filterName === "formulas_diagrams") {
+    return safeFrames.filter((frame) =>
+      FORMULA_DIAGRAM_TYPES.has(String(frame.frame_type || "").toLowerCase())
+    );
+  }
+  return safeFrames;
+}
+
+function applySessionDetailMetadata(targetState, detail) {
+  if (!targetState || !detail || typeof detail !== "object") {
+    return;
+  }
+  const transcriptCount = toNonNegativeIntOrNull(detail.transcript_segment_count);
+  if (transcriptCount !== null) {
+    targetState.transcriptSegmentCount = transcriptCount;
+  }
+  const visualCount = toNonNegativeIntOrNull(detail.visual_frame_count);
+  if (visualCount !== null) {
+    targetState.visualFrameCount = visualCount;
+  }
+  const lowConfCount = toNonNegativeIntOrNull(detail.low_confidence_count);
+  if (lowConfCount !== null) {
+    targetState.lowConfidenceCount = lowConfCount;
+  }
+  const inlineFramesRaw = extractFramesArray(detail);
+  if (inlineFramesRaw !== null) {
+    const normalizedFrames = normalizeVisualFrames(inlineFramesRaw);
+    targetState.visualFrames = normalizedFrames;
+    targetState.visualFramesLoaded = true;
+    targetState.visualFramesUnavailable = false;
+    targetState.lowConfidenceCount = normalizedFrames.filter((f) => f.low_confidence).length;
+    if (typeof targetState.visualFrameCount !== "number") {
+      targetState.visualFrameCount = normalizedFrames.length;
+    }
+  }
+  if (typeof detail.ingestion_mode === "string" && detail.ingestion_mode) {
+    targetState.ingestionMode = detail.ingestion_mode;
+  }
+  if (typeof detail.platform === "string" && detail.platform) {
+    targetState.platform = detail.platform;
+  }
+  if (Array.isArray(detail.pdfs)) {
+    targetState.pdfs = detail.pdfs;
+  }
+  if (typeof detail.chat_ready === "boolean") {
+    targetState.chatReady = targetState.chatReady || detail.chat_ready;
+  }
+  if (typeof detail.updated_at === "string" && detail.updated_at) {
+    targetState.updatedAt = detail.updated_at;
+  }
+  if (typeof detail.error_message === "string" && detail.error_message.trim()) {
+    targetState.errorMessage = detail.error_message.trim();
+  }
+}
+
+async function fetchVisualFramesForTab(tabId, sessionId, expectedPollToken) {
+  if (!sessionId || !hasConfiguredToken()) {
+    return;
+  }
+  const state = getTabJobState(tabId);
+  if (!state || state.pollToken !== expectedPollToken || state.visualFramesLoading) {
+    return;
+  }
+  if (!api || typeof api.listVisualFrames !== "function") {
+    state.visualFramesUnavailable = true;
+    if (tabId === activeTabId) {
+      renderActiveTabJobState();
+    }
+    return;
+  }
+
+  state.visualFramesLoading = true;
+  if (tabId === activeTabId) {
+    renderActiveTabJobState();
+  }
+
+  try {
+    const payload = await api.listVisualFrames(backendUrl, clientToken, sessionId);
+    const latest = getTabJobState(tabId);
+    if (!latest || latest.pollToken !== expectedPollToken) {
+      return;
+    }
+    const rawFrames = extractFramesArray(payload);
+    if (rawFrames !== null) {
+      const normalized = normalizeVisualFrames(rawFrames);
+      latest.visualFrames = normalized;
+      latest.visualFramesLoaded = true;
+      latest.visualFramesUnavailable = false;
+      latest.lowConfidenceCount = normalized.filter((f) => f.low_confidence).length;
+      if (typeof latest.visualFrameCount !== "number") {
+        latest.visualFrameCount = normalized.length;
+      }
+    } else {
+      latest.visualFramesUnavailable = true;
+    }
+  } catch {
+    const latest = getTabJobState(tabId);
+    if (!latest || latest.pollToken !== expectedPollToken) {
+      return;
+    }
+    // Gracefully treat 404/501 or unavailable frames endpoint as counts-only mode.
+    latest.visualFramesUnavailable = true;
+  } finally {
+    const latest = getTabJobState(tabId);
+    if (latest && latest.pollToken === expectedPollToken) {
+      latest.visualFramesLoading = false;
+      if (tabId === activeTabId) {
+        renderActiveTabJobState();
+      }
+    }
+  }
+}
+
+async function fetchAndApplySessionSummary(tabId, sessionId, expectedPollToken) {
+  if (!sessionId || !hasConfiguredToken()) {
+    return;
+  }
+  try {
+    const detail = await api.getSessionDetail(backendUrl, clientToken, sessionId);
+    const latest = getTabJobState(tabId);
+    if (!latest || latest.pollToken !== expectedPollToken) {
+      return;
+    }
+    applySessionDetailMetadata(latest, detail);
+    if (tabId === activeTabId) {
+      renderActiveTabJobState();
+    }
+    if (
+      !latest.visualFramesLoaded &&
+      !latest.visualFramesUnavailable &&
+      (latest.visualFrameCount || 0) > 0
+    ) {
+      fetchVisualFramesForTab(tabId, sessionId, expectedPollToken);
+    }
+  } catch {
+    // Keep job status UI intact if the optional summary fetch fails.
+  }
 }
 
 async function pollJobOnce(tabId, expectedToken) {
@@ -486,10 +817,17 @@ async function pollJobOnce(tabId, expectedToken) {
       latest.chatReady = nextChatReady;
     }
 
+    let shouldFetchSummary = false;
+    let summaryToken = expectedToken;
+
     if (isTerminalStatus(latest.status)) {
       stopPollingForTab(tabId);
+      summaryToken = latest.pollToken;
       if (latest.status === "indexed" || latest.status === "partial") {
         latest.progressPct = 100;
+        if (latest.sessionId) {
+          shouldFetchSummary = true;
+        }
       }
       if (!latest.terminalRefreshed) {
         latest.terminalRefreshed = true;
@@ -501,6 +839,10 @@ async function pollJobOnce(tabId, expectedToken) {
 
     if (tabId === activeTabId) {
       renderActiveTabJobState();
+    }
+
+    if (shouldFetchSummary) {
+      fetchAndApplySessionSummary(tabId, latest.sessionId, summaryToken);
     }
 
     if (shouldRefreshSessions) {
@@ -587,6 +929,7 @@ function clearStaleTabStateOnVideoSwitch(tabId, nextVideoState) {
   }
 
   stopPollingForTab(tabId);
+  revokeFrameBlobUrls(state);
   tabJobStates.delete(tabId);
 }
 
@@ -605,6 +948,251 @@ function updateAnalyzeButton() {
   );
   analyzeBtn.disabled = !canAnalyze;
   analyzeBtn.textContent = isSubmitting ? "Starting..." : "Analyze Full Video";
+}
+
+function createFrameCardElement(frame, jobState) {
+  const li = document.createElement("li");
+  li.className = frame.low_confidence ? "frame-card is-low-confidence" : "frame-card";
+
+  const meta = document.createElement("div");
+  meta.className = "frame-meta";
+
+  const tsPill = document.createElement("span");
+  tsPill.className = "frame-timestamp";
+  const tsText = `[${formatTimestamp(frame.timestamp_sec)}]`;
+  tsPill.textContent = tsText;
+  meta.appendChild(tsPill);
+
+  const typeBadge = document.createElement("span");
+  typeBadge.className = "badge badge-subtle";
+  typeBadge.textContent = frame.frame_type || "slide";
+  meta.appendChild(typeBadge);
+
+  const extractorLabel = formatExtractorLabel(frame.extractor);
+  if (extractorLabel) {
+    const extractorEl = document.createElement("span");
+    extractorEl.className = "frame-extractor";
+    extractorEl.textContent = extractorLabel;
+    meta.appendChild(extractorEl);
+  }
+
+  li.appendChild(meta);
+
+  if (frame.low_confidence) {
+    const warnRow = document.createElement("div");
+    warnRow.className = "frame-warn-row";
+
+    const warnBadge = document.createElement("span");
+    warnBadge.className = "badge badge-warn";
+    const confPct = formatConfidencePercent(frame.confidence);
+    warnBadge.textContent = confPct
+      ? `Low Confidence · Verify · ${confPct}`
+      : "Low Confidence · Verify";
+    warnRow.appendChild(warnBadge);
+    li.appendChild(warnRow);
+  }
+
+  const hasCropHint = Boolean(
+    (typeof frame.image_url === "string" && frame.image_url.trim()) ||
+      (typeof frame.crop_url === "string" && frame.crop_url.trim()) ||
+      (typeof frame.crop_path === "string" && frame.crop_path.trim())
+  );
+  const safeThumbUrl = resolveSafeFrameUrl(frame, backendUrl);
+
+  if (safeThumbUrl) {
+    const thumbWrap = document.createElement("div");
+    thumbWrap.className = "frame-thumb-wrap";
+
+    const img = document.createElement("img");
+    img.loading = "lazy";
+    img.alt = `Visual frame at ${tsText}`;
+    img.className =
+      jobState.expandedFrameIds && jobState.expandedFrameIds.has(frame.id)
+        ? "frame-thumb is-expanded"
+        : "frame-thumb";
+
+    const fallback = document.createElement("p");
+    fallback.className = "frame-thumb-fallback hidden";
+    fallback.textContent = "Screenshot preview unavailable";
+
+    img.addEventListener("error", () => {
+      img.classList.add("hidden");
+      fallback.classList.remove("hidden");
+    });
+
+    img.addEventListener("click", () => {
+      if (!jobState.expandedFrameIds) {
+        jobState.expandedFrameIds = new Set();
+      }
+      if (jobState.expandedFrameIds.has(frame.id)) {
+        jobState.expandedFrameIds.delete(frame.id);
+        img.classList.remove("is-expanded");
+      } else {
+        jobState.expandedFrameIds.add(frame.id);
+        img.classList.add("is-expanded");
+      }
+    });
+
+    if (!(jobState.frameBlobUrls instanceof Map)) {
+      jobState.frameBlobUrls = new Map();
+    }
+    const cachedBlobUrl = jobState.frameBlobUrls.get(safeThumbUrl);
+    if (cachedBlobUrl) {
+      img.src = cachedBlobUrl;
+    } else if (!hasConfiguredToken()) {
+      img.classList.add("hidden");
+      fallback.classList.remove("hidden");
+    } else {
+      img.classList.add("hidden");
+      const tokenForFetch = clientToken.trim();
+      const expectedPollToken = jobState.pollToken;
+      fetch(safeThumbUrl, {
+        method: "GET",
+        headers: {
+          "X-TG-Client-Token": tokenForFetch,
+        },
+      })
+        .then((res) => {
+          if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+          }
+          return res.blob();
+        })
+        .then((blob) => {
+          if (jobState.pollToken !== expectedPollToken) {
+            return;
+          }
+          const existing = jobState.frameBlobUrls.get(safeThumbUrl);
+          if (existing) {
+            img.src = existing;
+            img.classList.remove("hidden");
+            return;
+          }
+          const blobUrl = URL.createObjectURL(blob);
+          jobState.frameBlobUrls.set(safeThumbUrl, blobUrl);
+          img.src = blobUrl;
+          img.classList.remove("hidden");
+        })
+        .catch(() => {
+          img.classList.add("hidden");
+          fallback.classList.remove("hidden");
+        });
+    }
+
+    thumbWrap.appendChild(img);
+    thumbWrap.appendChild(fallback);
+    li.appendChild(thumbWrap);
+  } else if (hasCropHint) {
+    const thumbWrap = document.createElement("div");
+    thumbWrap.className = "frame-thumb-wrap";
+
+    const fallback = document.createElement("p");
+    fallback.className = "frame-thumb-fallback";
+    fallback.textContent = "Screenshot preview unavailable";
+    thumbWrap.appendChild(fallback);
+    li.appendChild(thumbWrap);
+  }
+
+  if (frame.content_text && frame.content_text.trim()) {
+    const contentEl = document.createElement("pre");
+    contentEl.className = "frame-content";
+    contentEl.textContent = frame.content_text.trim();
+    li.appendChild(contentEl);
+  }
+
+  return li;
+}
+
+function renderVisualPreview(jobState) {
+  const frames = Array.isArray(jobState.visualFrames) ? jobState.visualFrames : [];
+  const countFromDetail =
+    typeof jobState.visualFrameCount === "number" ? jobState.visualFrameCount : 0;
+  const totalCount = frames.length > 0 ? frames.length : countFromDetail;
+
+  if (totalCount <= 0 && frames.length === 0) {
+    visualPreviewSection.classList.add("hidden");
+    clearElementChildren(visualFramesList);
+    return;
+  }
+
+  const lowConfCount =
+    frames.length > 0
+      ? frames.filter((f) => f.low_confidence).length
+      : Math.max(0, jobState.lowConfidenceCount || 0);
+
+  visualPreviewToggleBtn.textContent = `Visual Frames & Formulas (${totalCount})`;
+  visualPreviewToggleBtn.setAttribute("aria-expanded", String(Boolean(jobState.visualPreviewOpen)));
+
+  if (lowConfCount > 0) {
+    visualLowConfBadge.textContent = `${lowConfCount} low-confidence`;
+    visualLowConfBadge.classList.remove("hidden");
+  } else {
+    visualLowConfBadge.textContent = "";
+    visualLowConfBadge.classList.add("hidden");
+  }
+
+  visualPreviewSection.classList.remove("hidden");
+
+  if (!jobState.visualPreviewOpen) {
+    visualPreviewBody.classList.add("hidden");
+    return;
+  }
+
+  visualPreviewBody.classList.remove("hidden");
+
+  if (jobState.visualFramesLoading) {
+    visualPreviewLoading.classList.remove("hidden");
+    visualFilterRow.classList.add("hidden");
+    visualPreviewFallback.classList.add("hidden");
+    visualPreviewEmpty.classList.add("hidden");
+    visualFramesList.classList.add("hidden");
+    return;
+  }
+
+  visualPreviewLoading.classList.add("hidden");
+
+  if (frames.length === 0) {
+    visualFilterRow.classList.add("hidden");
+    visualPreviewEmpty.classList.add("hidden");
+    visualFramesList.classList.add("hidden");
+    clearElementChildren(visualFramesList);
+    const frameUnit = countFromDetail === 1 ? "frame" : "frames";
+    visualPreviewFallback.textContent = `${countFromDetail} visual ${frameUnit} indexed. Detailed frame previews will appear automatically once the backend frames list is available.`;
+    visualPreviewFallback.classList.remove("hidden");
+    return;
+  }
+
+  visualPreviewFallback.classList.add("hidden");
+  visualFilterRow.classList.remove("hidden");
+
+  const activeFilter = jobState.visualFilter || "all";
+  visualFilterLowConfBtn.textContent = `Low Confidence (${lowConfCount})`;
+
+  const filterButtons = [
+    [visualFilterAllBtn, "all"],
+    [visualFilterLowConfBtn, "low_confidence"],
+    [visualFilterFormulasBtn, "formulas_diagrams"],
+  ];
+  for (const [btn, key] of filterButtons) {
+    const isActive = activeFilter === key;
+    btn.classList.toggle("is-active", isActive);
+    btn.setAttribute("aria-pressed", String(isActive));
+  }
+
+  const filtered = filterVisualFrames(frames, activeFilter);
+  clearElementChildren(visualFramesList);
+
+  if (filtered.length === 0) {
+    visualFramesList.classList.add("hidden");
+    visualPreviewEmpty.classList.remove("hidden");
+    return;
+  }
+
+  visualPreviewEmpty.classList.add("hidden");
+  for (const frame of filtered) {
+    visualFramesList.appendChild(createFrameCardElement(frame, jobState));
+  }
+  visualFramesList.classList.remove("hidden");
 }
 
 function renderActiveTabJobState() {
@@ -709,13 +1297,76 @@ function renderActiveTabJobState() {
     jobPreparingLabel.classList.add("hidden");
   }
 
-  if (jobState.errorMessage && (normStatus === "failed" || normStatus === "partial")) {
+  const hasTranscriptCount = typeof jobState.transcriptSegmentCount === "number";
+  const hasVisualCount = typeof jobState.visualFrameCount === "number";
+  if (hasTranscriptCount || hasVisualCount) {
+    if (hasTranscriptCount) {
+      jobTranscriptCount.textContent = formatCountLabel(
+        "Transcript",
+        jobState.transcriptSegmentCount,
+        "segment",
+        "segments"
+      );
+      jobTranscriptCount.classList.remove("hidden");
+    } else {
+      jobTranscriptCount.textContent = "";
+      jobTranscriptCount.classList.add("hidden");
+    }
+
+    if (hasVisualCount) {
+      jobVisualCount.textContent = formatCountLabel(
+        "Visuals",
+        jobState.visualFrameCount,
+        "frame",
+        "frames"
+      );
+      jobVisualCount.classList.toggle("is-muted", jobState.visualFrameCount === 0);
+      if (jobState.visualFrameCount === 0) {
+        jobVisualCount.title = "No visual frames yet";
+      } else {
+        jobVisualCount.title = "";
+      }
+      jobVisualCount.classList.remove("hidden");
+    } else {
+      jobVisualCount.textContent = "";
+      jobVisualCount.classList.add("hidden");
+    }
+
+    jobSummaryStrip.classList.remove("hidden");
+  } else {
+    jobSummaryStrip.classList.add("hidden");
+    jobTranscriptCount.textContent = "";
+    jobTranscriptCount.classList.add("hidden");
+    jobVisualCount.textContent = "";
+    jobVisualCount.classList.add("hidden");
+  }
+
+  if (normStatus === "partial") {
+    jobPartialText.textContent =
+      "Transcript is ready, but visual frame extraction was partially degraded (storyboard/captions fallback). Some whiteboard formulas or diagrams may be missing.";
+    if (jobState.errorMessage) {
+      jobPartialDetail.textContent = jobState.errorMessage;
+      jobPartialDetail.classList.remove("hidden");
+    } else {
+      jobPartialDetail.textContent = "";
+      jobPartialDetail.classList.add("hidden");
+    }
+    jobPartialNotice.classList.remove("hidden");
+  } else {
+    jobPartialDetail.textContent = "";
+    jobPartialDetail.classList.add("hidden");
+    jobPartialNotice.classList.add("hidden");
+  }
+
+  if (jobState.errorMessage && normStatus === "failed") {
     jobErrorMsg.textContent = jobState.errorMessage;
     jobErrorMsg.classList.remove("hidden");
   } else {
     jobErrorMsg.textContent = "";
     jobErrorMsg.classList.add("hidden");
   }
+
+  renderVisualPreview(jobState);
 
   if (jobState.pollError) {
     jobPollErrorText.textContent = `Polling paused after ${MAX_CONSECUTIVE_POLL_FAILURES} failures: ${jobState.pollError}`;
@@ -1044,6 +1695,7 @@ async function handleInspectSession(sessionId) {
 
     stopPollingForTab(targetTabId);
     const prevState = getTabJobState(targetTabId);
+    revokeFrameBlobUrls(prevState);
     const nextPollToken = (prevState ? prevState.pollToken : 0) + 1;
 
     const status = normalizeStatus(detail.status) || "indexed";
@@ -1068,6 +1720,7 @@ async function handleInspectSession(sessionId) {
         : null;
     nextState.updatedAt =
       typeof detail.updated_at === "string" ? detail.updated_at : null;
+    applySessionDetailMetadata(nextState, detail);
     nextState.jobId =
       typeof detail.job_id === "string" && detail.job_id ? detail.job_id : null;
     nextState.inspectedSessionTitle =
@@ -1107,7 +1760,22 @@ async function handleInspectSession(sessionId) {
         renderActiveTabJobState();
       }
       startPollingForTab(targetTabId);
+      if (
+        !nextState.visualFramesLoaded &&
+        !nextState.visualFramesUnavailable &&
+        (nextState.visualFrameCount || 0) > 0
+      ) {
+        fetchVisualFramesForTab(targetTabId, nextState.sessionId, nextState.pollToken);
+      }
       return;
+    }
+
+    if (
+      !nextState.visualFramesLoaded &&
+      !nextState.visualFramesUnavailable &&
+      (nextState.visualFrameCount || 0) > 0
+    ) {
+      fetchVisualFramesForTab(targetTabId, nextState.sessionId, nextState.pollToken);
     }
 
     if (targetTabId === activeTabId) {
@@ -1137,6 +1805,7 @@ async function handleDeleteSession(sessionId, buttonEl) {
     for (const [tabId, jobState] of Array.from(tabJobStates.entries())) {
       if (jobState && jobState.sessionId === sessionId) {
         stopPollingForTab(tabId);
+        revokeFrameBlobUrls(jobState);
         tabJobStates.delete(tabId);
         if (tabId === activeTabId) {
           renderActiveTabJobState();
@@ -1222,6 +1891,7 @@ async function startAnalyzeForTab(targetTabId, { forceReanalyze = false } = {}) 
 
   // Cancel any prior poll loop for this tab before starting a new analyze request.
   stopPollingForTab(targetTabId);
+  revokeFrameBlobUrls(prevState);
   const nextPollToken = (prevState ? prevState.pollToken : 0) + 1;
 
   const jobState = createEmptyTabJobState();
@@ -1278,6 +1948,9 @@ async function startAnalyzeForTab(targetTabId, { forceReanalyze = false } = {}) 
       if (targetTabId === activeTabId) {
         renderActiveTabJobState();
       }
+      if (current.sessionId) {
+        fetchAndApplySessionSummary(targetTabId, current.sessionId, current.pollToken);
+      }
       await loadSessions();
       return;
     }
@@ -1313,6 +1986,12 @@ async function startAnalyzeForTab(targetTabId, { forceReanalyze = false } = {}) 
 
     if (targetTabId === activeTabId) {
       renderActiveTabJobState();
+    }
+    if (
+      (current.status === "indexed" || current.status === "partial") &&
+      current.sessionId
+    ) {
+      fetchAndApplySessionSummary(targetTabId, current.sessionId, current.pollToken);
     }
     await loadSessions();
   } catch (err) {
@@ -1590,6 +2269,7 @@ loginRequiredDismissBtn.addEventListener("click", () => {
     return;
   }
   stopPollingForTab(activeTabId);
+  revokeFrameBlobUrls(getTabJobState(activeTabId));
   tabJobStates.delete(activeTabId);
   renderActiveTabJobState();
 });
@@ -1611,6 +2291,7 @@ jobDismissBtn.addEventListener("click", () => {
     return;
   }
   stopPollingForTab(activeTabId);
+  revokeFrameBlobUrls(getTabJobState(activeTabId));
   tabJobStates.delete(activeTabId);
   renderActiveTabJobState();
 });
@@ -1621,6 +2302,47 @@ jobRetryPollBtn.addEventListener("click", () => {
   }
   startPollingForTab(activeTabId);
 });
+
+visualPreviewToggleBtn.addEventListener("click", () => {
+  if (typeof activeTabId !== "number") {
+    return;
+  }
+  const state = getTabJobState(activeTabId);
+  if (!state) {
+    return;
+  }
+  state.visualPreviewOpen = !state.visualPreviewOpen;
+  renderActiveTabJobState();
+
+  if (
+    state.visualPreviewOpen &&
+    !state.visualFramesLoaded &&
+    !state.visualFramesUnavailable &&
+    !state.visualFramesLoading &&
+    state.sessionId &&
+    (state.visualFrameCount || 0) > 0
+  ) {
+    fetchVisualFramesForTab(activeTabId, state.sessionId, state.pollToken);
+  }
+});
+
+for (const [btn, filterName] of [
+  [visualFilterAllBtn, "all"],
+  [visualFilterLowConfBtn, "low_confidence"],
+  [visualFilterFormulasBtn, "formulas_diagrams"],
+]) {
+  btn.addEventListener("click", () => {
+    if (typeof activeTabId !== "number") {
+      return;
+    }
+    const state = getTabJobState(activeTabId);
+    if (!state) {
+      return;
+    }
+    state.visualFilter = filterName;
+    renderActiveTabJobState();
+  });
+}
 
 checkBtn.addEventListener("click", checkBackend);
 

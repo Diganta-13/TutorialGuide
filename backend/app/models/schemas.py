@@ -84,3 +84,20 @@ class SessionTranscriptResponse(BaseModel):
     session_id: str
     count: int
     segments: list[TranscriptSegmentResponse]
+
+
+class VisualFrameResponse(BaseModel):
+    id: str
+    timestamp_sec: float
+    frame_type: str
+    extractor: str
+    content_text: str | None = None
+    confidence: float | None = None
+    low_confidence: bool
+    image_url: str
+
+
+class SessionFramesResponse(BaseModel):
+    session_id: str
+    count: int
+    frames: list[VisualFrameResponse]
