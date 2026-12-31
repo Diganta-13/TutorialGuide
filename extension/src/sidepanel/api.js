@@ -151,6 +151,14 @@
     });
   }
 
+  function listVisualFrames(baseUrl, token, sessionId) {
+    const root = normalizeBaseUrl(baseUrl);
+    return requestJson(`${root}/api/v1/sessions/${encodeURIComponent(sessionId)}/frames`, {
+      method: "GET",
+      headers: buildAuthHeaders(token, false),
+    });
+  }
+
   function getJobStatus(baseUrl, token, jobId) {
     const root = normalizeBaseUrl(baseUrl);
     return requestJson(`${root}/api/v1/jobs/${encodeURIComponent(jobId)}`, {
@@ -165,6 +173,7 @@
     checkHealth,
     listSessions,
     getSessionDetail,
+    listVisualFrames,
     analyzeSession,
     deleteSession,
     getJobStatus,
