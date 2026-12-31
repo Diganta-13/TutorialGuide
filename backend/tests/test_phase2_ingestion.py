@@ -33,9 +33,12 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     test_settings = Settings(
         groq_api_key="test-groq-key",
+        gemini_api_key="",
+        openrouter_api_key="",
         tg_client_token=TEST_TOKEN,
         db_path=str(db_file),
         temp_media_dir=str(temp_dir),
+        frames_dir=str(tmp_path / "frames"),
         temp_ttl_minutes=30,
     )
 
@@ -201,6 +204,7 @@ def test_run_ingestion_job_captions_success_sets_chat_ready(isolated_env):
         },
     ]
     monkeypatch.setattr(worker_mod, "fetch_best_captions", lambda _vid: (sample_segments, "en"))
+    monkeypatch.setattr(worker_mod, "_run_visual_stage", lambda *args, **kwargs: (True, None))
 
     res = client.post(
         "/api/v1/sessions/analyze",
@@ -216,7 +220,7 @@ def test_run_ingestion_job_captions_success_sets_chat_ready(isolated_env):
     assert job.status_code == 200
     job_data = job.json()
     assert job_data["status"] == "indexed"
-    assert job_data["stage"] == "transcript_ready"
+    assert job_data["stage"] == "completed"
     assert job_data["progress_pct"] == 100
     assert job_data["chat_ready"] is True
 

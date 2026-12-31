@@ -10,10 +10,12 @@ from app.models.schemas import (
     JobStatusResponse,
     PdfSummary,
     SessionDetail,
+    SessionFramesResponse,
     SessionListResponse,
     SessionSummary,
     SessionTranscriptResponse,
     TranscriptSegmentResponse,
+    VisualFrameResponse,
 )
 from app.services.canonical import canonicalize_url
 
@@ -285,6 +287,10 @@ def delete_session(session_id: str) -> bool:
     if temp_session_dir.exists() and temp_session_dir.is_dir():
         shutil.rmtree(temp_session_dir, ignore_errors=True)
 
+    frames_session_dir = get_settings().resolved_frames_dir() / session_id
+    if frames_session_dir.exists() and frames_session_dir.is_dir():
+        shutil.rmtree(frames_session_dir, ignore_errors=True)
+
     return True
 
 
@@ -342,3 +348,72 @@ def get_session_transcript(session_id: str) -> SessionTranscriptResponse | None:
         )
     finally:
         conn.close()
+
+
+def get_session_frames(session_id: str) -> SessionFramesResponse | None:
+    conn = get_connection()
+    try:
+        exists = conn.execute(
+            "SELECT 1 FROM sessions WHERE id = ?;",
+            (session_id,),
+        ).fetchone()
+        if exists is None:
+            return None
+
+        rows = conn.execute(
+            """
+            SELECT id, timestamp_sec, frame_type, extractor, content_text,
+                   confidence, low_confidence
+            FROM visual_frames
+            WHERE session_id = ?
+            ORDER BY timestamp_sec ASC, rowid ASC;
+            """,
+            (session_id,),
+        ).fetchall()
+
+        frames = [
+            VisualFrameResponse(
+                id=r["id"],
+                timestamp_sec=r["timestamp_sec"],
+                frame_type=r["frame_type"],
+                extractor=r["extractor"],
+                content_text=r["content_text"],
+                confidence=r["confidence"],
+                low_confidence=bool(r["low_confidence"]),
+                image_url=f"/api/v1/sessions/{session_id}/frames/{r['id']}/image",
+            )
+            for r in rows
+        ]
+        return SessionFramesResponse(
+            session_id=session_id,
+            count=len(frames),
+            frames=frames,
+        )
+    finally:
+        conn.close()
+
+
+def get_frame_image_path(session_id: str, frame_id: str) -> Path | None:
+    # Strict path-traversal protection
+    if (
+        not session_id
+        or not frame_id
+        or "/" in session_id
+        or "\\" in session_id
+        or ".." in session_id
+        or "/" in frame_id
+        or "\\" in frame_id
+        or ".." in frame_id
+    ):
+        return None
+
+    frames_root = get_settings().resolved_frames_dir().resolve()
+    candidate = (frames_root / session_id / f"{frame_id}.jpg").resolve()
+    try:
+        candidate.relative_to(frames_root)
+    except ValueError:
+        return None
+
+    if not candidate.is_file():
+        return None
+    return candidate
