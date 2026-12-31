@@ -177,6 +177,78 @@
             </span>
           </div>
 
+          <div id="job-summary-strip" class="summary-strip hidden" aria-label="Extraction summary">
+            <span id="job-transcript-count" class="summary-pill hidden"></span>
+            <span id="job-visual-count" class="summary-pill hidden"></span>
+          </div>
+
+          <div id="job-partial-notice" class="callout callout-amber hidden" role="status">
+            <p class="callout-title">Partial Visual Fallback</p>
+            <p id="job-partial-text" class="callout-text">
+              Transcript is ready, but visual frame extraction was partially degraded (storyboard/captions fallback). Some whiteboard formulas or diagrams may be missing.
+            </p>
+            <p id="job-partial-detail" class="callout-note hidden"></p>
+          </div>
+
+          <div id="visual-preview-section" class="visual-preview hidden" aria-label="Visual frames preview">
+            <div class="visual-preview-header">
+              <button
+                id="visual-preview-toggle-btn"
+                class="btn-secondary btn-compact visual-toggle-btn"
+                type="button"
+                aria-expanded="false"
+                aria-controls="visual-preview-body"
+              >
+                Visual Frames &amp; Formulas (0)
+              </button>
+              <span id="visual-low-conf-badge" class="badge badge-warn hidden"></span>
+            </div>
+
+            <div id="visual-preview-body" class="visual-preview-body hidden">
+              <div id="visual-filter-row" class="filter-row hidden" role="group" aria-label="Filter visual frames">
+                <button
+                  id="visual-filter-all"
+                  class="filter-pill is-active"
+                  type="button"
+                  data-filter="all"
+                  aria-pressed="true"
+                >
+                  All
+                </button>
+                <button
+                  id="visual-filter-low-conf"
+                  class="filter-pill"
+                  type="button"
+                  data-filter="low_confidence"
+                  aria-pressed="false"
+                >
+                  Low Confidence (0)
+                </button>
+                <button
+                  id="visual-filter-formulas"
+                  class="filter-pill"
+                  type="button"
+                  data-filter="formulas_diagrams"
+                  aria-pressed="false"
+                >
+                  Formulas &amp; Diagrams
+                </button>
+              </div>
+
+              <p id="visual-preview-loading" class="muted-msg hidden" role="status">
+                Loading visual frames...
+              </p>
+
+              <div id="visual-preview-fallback" class="info-note hidden" role="status"></div>
+
+              <div id="visual-preview-empty" class="empty-state hidden">
+                No frames match this filter.
+              </div>
+
+              <ul id="visual-frames-list" class="frames-list hidden" aria-label="Extracted visual frames"></ul>
+            </div>
+          </div>
+
           <p id="job-error-msg" class="error hidden" role="alert"></p>
 
           <div class="job-poll-error hidden" id="job-poll-error-box" role="alert">
