@@ -27,6 +27,7 @@ const STAGE_LABELS = {
   video_download: "Downloading Video",
   visual_download: "Downloading Video",
   keyframes: "Extracting Keyframes",
+  extracting_frames: "Extracting Keyframes",
   visual_extract: "Extracting Keyframes",
   keyframe_extract: "Extracting Keyframes",
   storyboard: "Processing Storyboards",
@@ -40,6 +41,7 @@ const STAGE_LABELS = {
   visual_ocr: "Running OCR",
   paddleocr: "Running OCR",
   visual_vlm: "Analyzing Visuals (VLM)",
+  analyzing_frames: "Analyzing Formulas & Diagrams",
   vlm: "Visual VLM",
   indexing: "Indexing",
   vector_index: "Indexing Vectors",
@@ -47,6 +49,7 @@ const STAGE_LABELS = {
   indexed: "Completed",
   complete: "Completed",
   completed: "Completed",
+  transcript_only_partial: "Transcript Ready (Visuals Skipped)",
   partial: "Completed (Partial)",
   failed: "Failed",
 };
@@ -226,6 +229,7 @@ function createEmptyTabJobState() {
     visualFilter: "all",
     visualPreviewOpen: false,
     expandedFrameIds: new Set(),
+    frameBlobUrls: new Map(),
     pdfs: null,
     inspectedSessionTitle: null,
     analyzePayload: null,
@@ -443,9 +447,24 @@ function stopPollingForTab(tabId) {
   state.polling = false;
 }
 
+function revokeFrameBlobUrls(jobState) {
+  if (!jobState || !(jobState.frameBlobUrls instanceof Map)) {
+    return;
+  }
+  for (const blobUrl of jobState.frameBlobUrls.values()) {
+    try {
+      URL.revokeObjectURL(blobUrl);
+    } catch {
+      // Ignore already-revoked blob URLs.
+    }
+  }
+  jobState.frameBlobUrls.clear();
+}
+
 function stopAllPolling() {
-  for (const tabId of tabJobStates.keys()) {
+  for (const [tabId, state] of tabJobStates.entries()) {
     stopPollingForTab(tabId);
+    revokeFrameBlobUrls(state);
   }
 }
 
@@ -480,7 +499,7 @@ const EXTRACTOR_LABELS = {
   gemini_vlm: "Gemini VLM",
   openrouter_vlm: "OpenRouter VLM",
 };
-const FORMULA_DIAGRAM_TYPES = new Set(["handwritten", "diagram", "code"]);
+const FORMULA_DIAGRAM_TYPES = new Set(["handwritten", "math", "diagram", "code"]);
 
 function formatExtractorLabel(extractor) {
   const key = typeof extractor === "string" ? extractor.trim().toLowerCase() : "";
@@ -506,11 +525,13 @@ function resolveSafeFrameUrl(frame, baseUrl) {
     return null;
   }
   const candidate =
-    typeof frame.crop_url === "string" && frame.crop_url.trim()
-      ? frame.crop_url.trim()
-      : typeof frame.crop_path === "string" && frame.crop_path.trim()
-        ? frame.crop_path.trim()
-        : "";
+    typeof frame.image_url === "string" && frame.image_url.trim()
+      ? frame.image_url.trim()
+      : typeof frame.crop_url === "string" && frame.crop_url.trim()
+        ? frame.crop_url.trim()
+        : typeof frame.crop_path === "string" && frame.crop_path.trim()
+          ? frame.crop_path.trim()
+          : "";
   if (!candidate || candidate.startsWith("//")) {
     return null;
   }
@@ -586,6 +607,7 @@ function normalizeVisualFrames(rawFrames) {
           ? item.confidence
           : null,
       low_confidence: Boolean(item.low_confidence),
+      image_url: typeof item.image_url === "string" ? item.image_url : null,
       crop_path: typeof item.crop_path === "string" ? item.crop_path : null,
       crop_url: typeof item.crop_url === "string" ? item.crop_url : null,
     }));
@@ -907,6 +929,7 @@ function clearStaleTabStateOnVideoSwitch(tabId, nextVideoState) {
   }
 
   stopPollingForTab(tabId);
+  revokeFrameBlobUrls(state);
   tabJobStates.delete(tabId);
 }
 
@@ -970,7 +993,8 @@ function createFrameCardElement(frame, jobState) {
   }
 
   const hasCropHint = Boolean(
-    (typeof frame.crop_url === "string" && frame.crop_url.trim()) ||
+    (typeof frame.image_url === "string" && frame.image_url.trim()) ||
+      (typeof frame.crop_url === "string" && frame.crop_url.trim()) ||
       (typeof frame.crop_path === "string" && frame.crop_path.trim())
   );
   const safeThumbUrl = resolveSafeFrameUrl(frame, backendUrl);
@@ -980,7 +1004,6 @@ function createFrameCardElement(frame, jobState) {
     thumbWrap.className = "frame-thumb-wrap";
 
     const img = document.createElement("img");
-    img.src = safeThumbUrl;
     img.loading = "lazy";
     img.alt = `Visual frame at ${tsText}`;
     img.className =
@@ -1009,6 +1032,52 @@ function createFrameCardElement(frame, jobState) {
         img.classList.add("is-expanded");
       }
     });
+
+    if (!(jobState.frameBlobUrls instanceof Map)) {
+      jobState.frameBlobUrls = new Map();
+    }
+    const cachedBlobUrl = jobState.frameBlobUrls.get(safeThumbUrl);
+    if (cachedBlobUrl) {
+      img.src = cachedBlobUrl;
+    } else if (!hasConfiguredToken()) {
+      img.classList.add("hidden");
+      fallback.classList.remove("hidden");
+    } else {
+      img.classList.add("hidden");
+      const tokenForFetch = clientToken.trim();
+      const expectedPollToken = jobState.pollToken;
+      fetch(safeThumbUrl, {
+        method: "GET",
+        headers: {
+          "X-TG-Client-Token": tokenForFetch,
+        },
+      })
+        .then((res) => {
+          if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+          }
+          return res.blob();
+        })
+        .then((blob) => {
+          if (jobState.pollToken !== expectedPollToken) {
+            return;
+          }
+          const existing = jobState.frameBlobUrls.get(safeThumbUrl);
+          if (existing) {
+            img.src = existing;
+            img.classList.remove("hidden");
+            return;
+          }
+          const blobUrl = URL.createObjectURL(blob);
+          jobState.frameBlobUrls.set(safeThumbUrl, blobUrl);
+          img.src = blobUrl;
+          img.classList.remove("hidden");
+        })
+        .catch(() => {
+          img.classList.add("hidden");
+          fallback.classList.remove("hidden");
+        });
+    }
 
     thumbWrap.appendChild(img);
     thumbWrap.appendChild(fallback);
@@ -1626,6 +1695,7 @@ async function handleInspectSession(sessionId) {
 
     stopPollingForTab(targetTabId);
     const prevState = getTabJobState(targetTabId);
+    revokeFrameBlobUrls(prevState);
     const nextPollToken = (prevState ? prevState.pollToken : 0) + 1;
 
     const status = normalizeStatus(detail.status) || "indexed";
@@ -1735,6 +1805,7 @@ async function handleDeleteSession(sessionId, buttonEl) {
     for (const [tabId, jobState] of Array.from(tabJobStates.entries())) {
       if (jobState && jobState.sessionId === sessionId) {
         stopPollingForTab(tabId);
+        revokeFrameBlobUrls(jobState);
         tabJobStates.delete(tabId);
         if (tabId === activeTabId) {
           renderActiveTabJobState();
@@ -1820,6 +1891,7 @@ async function startAnalyzeForTab(targetTabId, { forceReanalyze = false } = {}) 
 
   // Cancel any prior poll loop for this tab before starting a new analyze request.
   stopPollingForTab(targetTabId);
+  revokeFrameBlobUrls(prevState);
   const nextPollToken = (prevState ? prevState.pollToken : 0) + 1;
 
   const jobState = createEmptyTabJobState();
@@ -2197,6 +2269,7 @@ loginRequiredDismissBtn.addEventListener("click", () => {
     return;
   }
   stopPollingForTab(activeTabId);
+  revokeFrameBlobUrls(getTabJobState(activeTabId));
   tabJobStates.delete(activeTabId);
   renderActiveTabJobState();
 });
@@ -2218,6 +2291,7 @@ jobDismissBtn.addEventListener("click", () => {
     return;
   }
   stopPollingForTab(activeTabId);
+  revokeFrameBlobUrls(getTabJobState(activeTabId));
   tabJobStates.delete(activeTabId);
   renderActiveTabJobState();
 });

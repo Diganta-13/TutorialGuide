@@ -305,3 +305,31 @@ def test_frames_endpoints_and_delete_cleanup(isolated_env):
     del_res = client.delete(f"/api/v1/sessions/{session_id}", headers=_auth_headers())
     assert del_res.status_code == 200
     assert not session_frames_dir.exists()
+
+
+def test_download_video_for_frames_stops_cleanly_on_403_no_bypass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import subprocess
+
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd, capture_output=True, text=True, check=False):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(
+            cmd,
+            returncode=1,
+            stdout="",
+            stderr="ERROR: unable to download video data: HTTP Error 403: Forbidden",
+        )
+
+    monkeypatch.setattr(visual_mod.subprocess, "run", _fake_run)
+
+    with pytest.raises(RuntimeError, match="no bypass performed"):
+        visual_mod.download_video_for_frames(
+            "https://www.youtube.com/watch?v=s2st_g8KrzY&list=PL123", tmp_path
+        )
+
+    assert len(calls) == 1
+    assert "--no-playlist" in calls[0]
+    assert "--extractor-args" not in calls[0]

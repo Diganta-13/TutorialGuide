@@ -332,13 +332,23 @@ def run_ingestion_job(session_id: str, job_id: str, url: str, platform: str) -> 
                 )
                 return
         except Exception as visual_exc:
+            msg = str(visual_exc).strip()
+            if "no bypass performed" in msg.lower():
+                friendly_msg = msg[:380]
+            else:
+                friendly_msg = (
+                    "Video stream unavailable or restricted (no bypass performed). "
+                    "Transcript is ready for Q&A and notes."
+                    if any(t in msg.lower() for t in ("401", "403", "drm", "forbidden"))
+                    else f"Visual analysis skipped: {msg[:340]}"
+                )
             _update_progress(
                 session_id,
                 job_id,
                 status="partial",
                 stage="transcript_only_partial",
                 progress_pct=100,
-                error_message=f"Visual analysis skipped: {str(visual_exc)[:340]}",
+                error_message=friendly_msg,
                 language=detected_lang,
             )
             return

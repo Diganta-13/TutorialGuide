@@ -20,8 +20,23 @@ def _require_ffmpeg() -> str:
     return ffmpeg_bin
 
 
+_ACCESS_OR_DRM_PATTERNS = (
+    "drm",
+    "widevine",
+    "playready",
+    "401",
+    "403",
+    "forbidden",
+    "unauthorized",
+    "private video",
+    "members-only",
+    "members only",
+    "sign in",
+)
+
+
 def download_video_for_frames(url: str, output_dir: Path) -> Path:
-    """Download a lightweight video-only stream (<=720p) for frame extraction."""
+    """Download a lightweight non-DRM video stream (<=720p) with a single clean yt-dlp call."""
     output_dir.mkdir(parents=True, exist_ok=True)
     out_template = str(output_dir / "source_video.%(ext)s")
 
@@ -32,19 +47,26 @@ def download_video_for_frames(url: str, output_dir: Path) -> Path:
         "--no-playlist",
         "--no-warnings",
         "-f",
-        "bestvideo[height<=720][ext=mp4]/bestvideo[height<=480]/best[height<=480]",
+        "bestvideo[height<=720][ext=mp4]/bestvideo[height<=480]/best[height<=480]/18",
         "-o",
         out_template,
         url,
     ]
     result = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if result.returncode != 0:
-        raise RuntimeError(f"yt-dlp video download failed: {result.stderr.strip()[:300]}")
+        detail = (result.stderr or result.stdout or "").strip()
+        lowered = detail.lower()
+        if any(token in lowered for token in _ACCESS_OR_DRM_PATTERNS):
+            raise RuntimeError(
+                "Video stream unavailable or restricted (no bypass performed). "
+                "Transcript is ready for Q&A and notes."
+            )
+        raise RuntimeError(f"yt-dlp video download failed: {detail[:260]}")
 
     candidates = [
         p
         for p in sorted(output_dir.glob("source_video.*"))
-        if p.is_file() and not p.name.endswith(".part")
+        if p.is_file() and not p.name.endswith((".part", ".ytdl"))
     ]
     if not candidates:
         raise RuntimeError("yt-dlp completed but no video file was created.")
